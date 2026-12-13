@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+
+    <group
+        android:scaleX="0.76"
+        android:scaleY="0.76"
+        android:translateX="512"
+        android:translateY="512">
+        <group
+            android:translateX="-512"
+            android:translateY="-497">
+
+            <!-- Subtle upper sheet tab -->
+            <path
+                android:fillAlpha="0.65"
+                android:fillColor="#FF000000"
+                android:pathData="M454,250 L724,250 C742.667,250 752,259.333 752,278 L752,326 L512,326 C498.667,326 488,321.333 480,312 L456,280 C451,273.333 447,264 454,250 Z" />
+
+            <!-- Folder silhouette with ferrite-gear punched out via evenOdd -->
+            <path
+                android:fillColor="#FF000000"
+                android:fillType="evenOdd"
+                android:pathData="M256,284 L424,284 C437.333,284 448,289.333 456,300 L480,332 C488,341.333 498.667,346 512,346 L768,346 C789.333,346 800,356.667 800,378 L800,676 L732,744 L256,744 C234.667,744 224,733.333 224,712 L224,316 C224,294.667 234.667,284 256,284 Z M470,437.33 L472.66,407.18 L551.34,407.18 L554,437.33 L592.04,459.29 L619.48,446.52 L658.82,514.66 L634.04,532.04 L634.04,575.96 L658.82,593.34 L619.48,661.48 L592.04,648.71 L554,670.67 L551.34,700.82 L472.66,700.82 L470,670.67 L431.96,648.71 L404.52,661.48 L365.18,593.34 L389.96,575.96 L389.96,532.04 L365.18,514.66 L404.52,446.52 L431.96,459.29 Z" />
+
+            <!-- Center play triangle inside punched gear -->
+            <path
+                android:fillColor="#FF000000"
+                android:pathData="M578.88,562.73 L501.12,607.62 C491.04,613.44 486,610.53 486,598.89 L486,509.11 C486,497.47 491.04,494.56 501.12,500.38 L578.88,545.27 C588.96,551.09 588.96,556.91 578.88,562.73 Z" />
+
+        </group>
+    </group>
+</vector>

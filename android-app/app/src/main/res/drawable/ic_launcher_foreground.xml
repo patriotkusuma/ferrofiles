@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+
+    <!-- Machined outer ring centered inside 66dp safe zone (r=285px around 512,512) -->
+    <path
+        android:pathData="M227,512 A285,285 0 1,0 797,512 A285,285 0 1,0 227,512 Z"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#FF2C3952"
+        android:strokeWidth="3" />
+
+    <!-- Foreground artwork centered at (512,512) and scaled 0.76x so all corners stay within 66dp safe zone -->
+    <group
+        android:scaleX="0.76"
+        android:scaleY="0.76"
+        android:translateX="512"
+        android:translateY="512">
+        <group
+            android:translateX="-512"
+            android:translateY="-497">
+
+            <!-- Media sheet behind folder -->
+            <path android:pathData="M316,278 C316,259.333 325.333,250 344,250 L724,250 C742.667,250 752,259.333 752,278 L752,380 L316,380 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:endX="752"
+                        android:endY="380"
+                        android:startX="316"
+                        android:startY="250"
+                        android:type="linear">
+                        <item
+                            android:color="#FFF1F5F9"
+                            android:offset="0" />
+                        <item
+                            android:color="#FF94A3B8"
+                            android:offset="1" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+
+            <!-- Ferro folder body -->
+            <path android:pathData="M256,284 L424,284 C437.333,284 448,289.333 456,300 L480,332 C488,341.333 498.667,346 512,346 L768,346 C789.333,346 800,356.667 800,378 L800,676 L732,744 L256,744 C234.667,744 224,733.333 224,712 L224,316 C224,294.667 234.667,284 256,284 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient
+                        android:endX="800"
+                        android:endY="744"
+                        android:startX="224"
+                        android:startY="284"
+                        android:type="linear">
+                        <item
+                            android:color="#FFFF8533"
+                            android:offset="0" />
+                        <item
+                            android:color="#FFFF5722"
+                            android:offset="0.55" />
+                        <item
+                            android:color="#FFD93814"
+                            android:offset="1" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+
+            <!-- Folder highlight accent bar -->
+            <path
+                android:fillAlpha="0.32"
+                android:fillColor="#FFFFE4D1"
+                android:pathData="M624,366 L756,366 C761.333,366 764,368.667 764,374 C764,379.333 761.333,382 756,382 L624,382 C618.667,382 616,379.333 616,374 C616,368.667 618.667,366 624,366 Z" />
+
+            <!-- Ferrite gear emblem -->
+            <path
+                android:fillColor="#FF121823"
+                android:pathData="M470,437.33 L472.66,407.18 L551.34,407.18 L554,437.33 L592.04,459.29 L619.48,446.52 L658.82,514.66 L634.04,532.04 L634.04,575.96 L658.82,593.34 L619.48,661.48 L592.04,648.71 L554,670.67 L551.34,700.82 L472.66,700.82 L470,670.67 L431.96,648.71 L404.52,661.48 L365.18,593.34 L389.96,575.96 L389.96,532.04 L365.18,514.66 L404.52,446.52 L431.96,459.29 Z" />
+
+            <!-- Gear inner ring -->
+            <path
+                android:pathData="M408,554 A104,104 0 1,0 616,554 A104,104 0 1,0 408,554 Z"
+                android:strokeAlpha="0.45"
+                android:strokeColor="#FFFF6E30"
+                android:strokeWidth="5" />
+
+            <!-- Media play icon -->
+            <path
+                android:fillColor="#FFF8FAFC"
+                android:pathData="M578.88,562.73 L501.12,607.62 C491.04,613.44 486,610.53 486,598.89 L486,509.11 C486,497.47 491.04,494.56 501.12,500.38 L578.88,545.27 C588.96,551.09 588.96,556.91 578.88,562.73 Z" />
+
+        </group>
+    </group>
+</vector>

@@ -1,0 +1,37 @@
+[package]
+name = "ferrofiles-core"
+version = "0.1.0"
+edition = "2021"
+description = "FerroFiles ultra-fast Rust Core Engine for parallel filesystem scanning, SQLite FTS5 indexing, 2-stage BLAKE3 deduplication, and atomic file operations."
+
+[lib]
+name = "ferrofiles_core"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+jwalk = "0.8"
+rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled-full"] }
+blake3 = "1.5"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2.0"
+uniffi = "0.28"
+jni = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+kamadak-exif = "0.5"
+zip = { version = "2.2", default-features = false, features = ["deflate", "aes-crypto"] }
+sevenz-rust2 = { version = "0.28", default-features = false, features = ["aes256", "compress", "ppmd", "util", "deflate"] }
+rar-reader = "0.1"
+tar = "0.4"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+lzma-rs = "0.3"
+ruzstd = "0.9"
+bzip2-rs = "0.1"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+
+[dev-dependencies]
+tempfile = "3.13"

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="linear-gradient-1" x1="0" y1="0" x2="1024" y2="1024" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#10151e"/>
+      <stop offset="1" stop-color="#1d2638"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="316" y1="250" x2="752" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f1f5f9"/>
+      <stop offset="1" stop-color="#94a3b8"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-3" x1="224" y1="284" x2="800" y2="744" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff8533"/>
+      <stop offset="0.55" stop-color="#ff5722"/>
+      <stop offset="1" stop-color="#d93814"/>
+    </linearGradient>
+  </defs>
+  <title>FerroFiles Icon</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="bg-iron" x="0" y="0" width="1024" height="1024" fill="url(#linear-gradient-1)"/>
+    <circle id="bg-machined-ring" cx="512" cy="512" r="370" fill="none" stroke="#2c3952" stroke-width="3" stroke-miterlimit="10" opacity="0.45"/>
+    <path id="media-sheet" d="M316 278 C316 259.333 325.333 250 344 250 L724 250 C742.667 250 752 259.333 752 278 L752 380 L316 380 Z" fill="url(#linear-gradient-2)"/>
+    <path id="ferro-folder" d="M256 284 L424 284 C437.333 284 448 289.333 456 300 L480 332 C488 341.333 498.667 346 512 346 L768 346 C789.333 346 800 356.667 800 378 L800 676 L732 744 L256 744 C234.667 744 224 733.333 224 712 L224 316 C224 294.667 234.667 284 256 284 Z" fill="url(#linear-gradient-3)"/>
+    <path id="folder-accent-bar" d="M624 366 L756 366 C761.333 366 764 368.667 764 374 C764 379.333 761.333 382 756 382 L624 382 C618.667 382 616 379.333 616 374 C616 368.667 618.667 366 624 366 Z" fill="#ffe4d1" opacity="0.32"/>
+    <polygon id="ferrite-gear" points="470,437.33 472.66,407.18 551.34,407.18 554,437.33 592.04,459.29 619.48,446.52 658.82,514.66 634.04,532.04 634.04,575.96 658.82,593.34 619.48,661.48 592.04,648.71 554,670.67 551.34,700.82 472.66,700.82 470,670.67 431.96,648.71 404.52,661.48 365.18,593.34 389.96,575.96 389.96,532.04 365.18,514.66 404.52,446.52 431.96,459.29" fill="#121823"/>
+    <circle id="gear-inner-ring" cx="512" cy="554" r="104" fill="none" stroke="#ff6e30" stroke-width="5" stroke-miterlimit="10" opacity="0.45"/>
+    <path id="media-play" d="M578.88 562.73 L501.12 607.62 C491.04 613.44 486 610.53 486 598.89 L486 509.11 C486 497.47 491.04 494.56 501.12 500.38 L578.88 545.27 C588.96 551.09 588.96 556.91 578.88 562.73 Z" fill="#f8fafc"/>
+  </g>
+</svg>

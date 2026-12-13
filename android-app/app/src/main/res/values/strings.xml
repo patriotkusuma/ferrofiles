@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="picker_label">FerroFiles Fast Picker</string>
+    <string name="doc_provider_root_recent">Recent &amp; Fast Search</string>
+    <string name="doc_provider_root_whatsapp">WhatsApp Media &amp; Docs</string>
+    <string name="doc_provider_root_internal">Internal Storage (Rust Indexed)</string>
+</resources>
