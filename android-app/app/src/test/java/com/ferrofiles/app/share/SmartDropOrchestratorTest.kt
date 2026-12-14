@@ -1,0 +1,384 @@
+package com.ferrofiles.app.share
+
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.ServerSocket
+import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+
+class SmartDropOrchestratorTest {
+
+    private lateinit var tempRoot: File
+    private lateinit var shareDir: File
+    private lateinit var dropDir: File
+    private lateinit var destDir: File
+    private var activeServer: FerroDropServer? = null
+
+    @Before
+    fun setUp() {
+        tempRoot = Files.createTempDirectory("ferro_smart_drop_test_").toFile()
+        shareDir = File(tempRoot, "share").apply { mkdirs() }
+        dropDir = File(tempRoot, "drop").apply { mkdirs() }
+        destDir = File(tempRoot, "dest").apply { mkdirs() }
+    }
+
+    @After
+    fun tearDown() {
+        activeServer?.stop()
+        activeServer = null
+        tempRoot.deleteRecursively()
+    }
+
+    @Test
+    fun smartDropPayload_encodeAndDecodeRoundTripOmitsNulls() {
+        val fullPayload = SmartDropPayload(
+            version = 1,
+            sessionId = "a1b2c3d4",
+            deviceName = "Pixel 9 \"Pro\" \\ Desk",
+            pin = "4821",
+            lanUrls = listOf("http://192.168.1.40:8765", "http://10.0.0.15:8765"),
+            hotspotSsid = "AndroidShare_99",
+            hotspotPassword = "pass;with:special\"chars",
+            hotspotUrl = "http://192.168.49.1:8765",
+            tunnelUrl = "https://demo-123.free.pinggy.net",
+            bleActive = true
+        )
+
+        val encoded = encodeSmartDropQr(fullPayload)
+        assertTrue(encoded.startsWith("FERRODROP1:{"))
+        assertFalse(encoded.contains('\n'))
+
+        val decoded = decodeSmartDropQr(encoded)
+        assertEquals(SmartDropParseResult.SmartPayload(fullPayload), decoded)
+
+        val minimal = SmartDropPayload(
+            sessionId = "ff00aa11",
+            deviceName = "Redmi",
+            lanUrls = listOf("http://192.168.0.12:8765")
+        )
+        val minimalEncoded = encodeSmartDropQr(minimal)
+        assertFalse(minimalEncoded.contains("\"pin\""))
+        assertFalse(minimalEncoded.contains("\"hotspotSsid\""))
+        assertFalse(minimalEncoded.contains("\"hotspotPassword\""))
+        assertFalse(minimalEncoded.contains("\"hotspotUrl\""))
+        assertFalse(minimalEncoded.contains("\"tunnelUrl\""))
+        assertFalse(minimalEncoded.contains("null"))
+        assertEquals(SmartDropParseResult.SmartPayload(minimal), decodeSmartDropQr(minimalEncoded))
+    }
+
+    @Test
+    fun decodeSmartDropQr_parsesHttpPinUrlsWifiQrAndRejectsUnsupported() {
+        assertEquals(
+            SmartDropParseResult.WebUrl("http://192.168.1.25:8765", "7392"),
+            decodeSmartDropQr("http://192.168.1.25:8765/?pin=7392")
+        )
+        assertEquals(
+            SmartDropParseResult.WebUrl("http://192.168.1.25:8765", "7392"),
+            decodeSmartDropQr("http://192.168.1.25:8765?pin=7392")
+        )
+        assertEquals(
+            SmartDropParseResult.WebUrl("https://rnx.free.pinggy.net", null),
+            decodeSmartDropQr("https://rnx.free.pinggy.net")
+        )
+        assertEquals(
+            SmartDropParseResult.WebUrl("https://rnx.free.pinggy.net/share?mode=1&view=list", "4410"),
+            decodeSmartDropQr("https://rnx.free.pinggy.net/share?mode=1&pin=4410&view=list")
+        )
+        assertEquals(
+            SmartDropParseResult.WebUrl("https://rnx.free.pinggy.net", "5501"),
+            decodeSmartDropQr("https://rnx.free.pinggy.net\nPIN: 5501")
+        )
+
+        // WIFI: QR with both S-first and T-first order + escaped characters
+        assertEquals(
+            SmartDropParseResult.WifiCredentials("Ferro;Hotspot:1", """p\w,"9"""),
+            decodeSmartDropQr("""WIFI:S:Ferro\;Hotspot\:1;T:WPA;P:p\\w\,\"9;;""")
+        )
+        val generatedWifiQr = buildWifiQrPayload("My:AP;Home", """a\b;c,d"e:f""")
+        assertEquals(
+            SmartDropParseResult.WifiCredentials("My:AP;Home", """a\b;c,d"e:f"""),
+            decodeSmartDropQr(generatedWifiQr)
+        )
+        assertEquals(
+            SmartDropParseResult.WifiCredentials("GuestOpen", ""),
+            decodeSmartDropQr("WIFI:T:nopass;S:GuestOpen;;")
+        )
+
+        // Unsupported inputs must not throw
+        assertTrue(decodeSmartDropQr("") is SmartDropParseResult.Unsupported)
+        assertTrue(decodeSmartDropQr("FERRODROP1:{not-json") is SmartDropParseResult.Unsupported)
+        assertTrue(decodeSmartDropQr("FERRODROP1:{\"deviceName\":\"NoSid\"}") is SmartDropParseResult.Unsupported)
+        assertTrue(decodeSmartDropQr("ftp://example.com/file.zip") is SmartDropParseResult.Unsupported)
+        assertTrue(decodeSmartDropQr("WIFI:T:WPA;;") is SmartDropParseResult.Unsupported)
+        assertTrue(decodeSmartDropQr("random qr text") is SmartDropParseResult.Unsupported)
+    }
+
+    @Test
+    fun bleProximityHelpers_encodeCommandsValidateConstantTimeAndDecodeReplies() {
+        val sid = "9f8e7d6c"
+        val cmd = buildBleCommand("REQ_HOTSPOT", sid)
+        assertEquals("REQ_HOTSPOT:9f8e7d6c", String(cmd, StandardCharsets.UTF_8))
+
+        // Constant-time sessionId validation
+        assertEquals("REQ_HOTSPOT", parseBleCommand(cmd, sid))
+        assertEquals("REQ_TUNNEL", parseBleCommand(buildBleCommand("REQ_TUNNEL", sid), sid))
+        assertEquals("STATUS", parseBleCommand(buildBleCommand("STATUS", sid), sid))
+
+        assertNull(parseBleCommand(cmd, "9f8e7d6d"))
+        assertNull(parseBleCommand(cmd, "9f8e7d6"))
+        assertNull(parseBleCommand(cmd, "9f8e7d6c0"))
+        assertNull(parseBleCommand("REQ_HOTSPOT".toByteArray(), sid))
+        assertNull(parseBleCommand(ByteArray(0), sid))
+        assertNull(parseBleCommand(":$sid".toByteArray(), sid))
+
+        // BLE ServiceData length fits <= 8 bytes so 2B + 16B UUID + 8B data = 26B <= 31B scan response
+        val serviceData = buildBleServiceDataBytes(sid)
+        assertEquals(8, serviceData.size)
+        assertTrue(matchesBleServiceData(serviceData, sid))
+        assertFalse(matchesBleServiceData(serviceData, "00000000"))
+        assertFalse(matchesBleServiceData(null, sid))
+
+        // Reply round-trip including escaped pipe characters and empty open password
+        val hotspotReply = encodeBleReply("HOTSPOT", "Ferro|AP", "sec\\ret|1", "http://192.168.49.1:8765")
+        assertEquals(
+            BleReply.Hotspot("Ferro|AP", "sec\\ret|1", "http://192.168.49.1:8765"),
+            decodeBleReply(hotspotReply)
+        )
+        assertEquals(
+            "HOTSPOT|SimpleAP||http://192.168.49.1:8765",
+            encodeBleReply("HOTSPOT", "SimpleAP", "", "http://192.168.49.1:8765")
+        )
+        assertEquals(
+            BleReply.Hotspot("SimpleAP", "", "http://192.168.49.1:8765"),
+            decodeBleReply("HOTSPOT|SimpleAP||http://192.168.49.1:8765")
+        )
+        assertEquals("LAN|http://192.168.1.10:8765", encodeBleReply("LAN", "http://192.168.1.10:8765"))
+        assertEquals(BleReply.Lan("http://192.168.1.10:8765"), decodeBleReply("LAN|http://192.168.1.10:8765"))
+        assertEquals("BUSY", encodeBleReply("BUSY"))
+        assertEquals(BleReply.Busy, decodeBleReply("BUSY"))
+        assertEquals("ERR|Hotspot gagal", encodeBleReply("ERR", "Hotspot gagal"))
+        assertEquals(BleReply.Error("Hotspot gagal"), decodeBleReply("ERR|Hotspot gagal"))
+    }
+
+    @Test
+    fun ferroDropClient_fetchManifestAndDownloadFile_enforcesPinSanitizesNamesAndUsesFactory() {
+        val largePayload = ByteArray(140_000) { idx -> ((idx * 29 + 3) and 0xFF).toByte() }
+        val textPayload = "Halo Smart Drop Receiver!".toByteArray(StandardCharsets.UTF_8)
+        val file1 = File(shareDir, "clip_big.bin").apply { writeBytes(largePayload) }
+        val file2 = File(shareDir, "note.txt").apply { writeBytes(textPayload) }
+
+        val server = FerroDropServer(
+            dropDirectory = dropDir,
+            deviceName = "SenderPhone",
+            preferredPort = 0,
+            initialPinEnabled = true,
+            initialPinCode = "7392"
+        )
+        activeServer = server
+        server.setSharedFiles(
+            listOf(
+                SharedDropItem("id-big", "../../evil_name.bin", file1.absolutePath, file1.length()),
+                SharedDropItem("id-txt", file2.name, file2.absolutePath, file2.length())
+            )
+        )
+        val port = server.start()
+        val peerUrl = "http://127.0.0.1:$port"
+
+        val factoryCalls = AtomicInteger(0)
+        val trackedFactory: (URL) -> HttpURLConnection = { url ->
+            factoryCalls.incrementAndGet()
+            url.openConnection() as HttpURLConnection
+        }
+
+        // 1. Missing/wrong PIN must return PinRequired on both manifest & download
+        assertEquals(
+            FerroDropClient.HeadProbeResult.PinRequired,
+            FerroDropClient.probeManifestHead(peerUrl, pin = null, connectionFactory = trackedFactory, timeoutMs = 500)
+        )
+        assertTrue(
+            FerroDropClient.fetchManifestFromPeer(peerUrl, pin = "0000", connectionFactory = trackedFactory)
+                is ManifestResult.PinRequired
+        )
+        assertTrue(
+            FerroDropClient.downloadFileFromPeer(
+                peerUrl = peerUrl,
+                file = PeerRemoteFile("id-txt", "note.txt", textPayload.size.toLong(), "text/plain"),
+                destDir = destDir,
+                pin = null,
+                connectionFactory = trackedFactory
+            ) is DownloadResult.PinRequired
+        )
+
+        // 2. Valid PIN returns manifest + files
+        assertEquals(
+            FerroDropClient.HeadProbeResult.Authorized,
+            FerroDropClient.probeManifestHead(peerUrl, pin = "7392", connectionFactory = trackedFactory, timeoutMs = 500)
+        )
+        val manifestRes = FerroDropClient.fetchManifestFromPeer(
+            peerUrl = peerUrl,
+            pin = "7392",
+            connectionFactory = trackedFactory
+        )
+        assertTrue(manifestRes is ManifestResult.Success)
+        val manifest = (manifestRes as ManifestResult.Success).manifest
+        assertEquals("SenderPhone", manifest.deviceName)
+        assertTrue(manifest.pinRequired)
+        assertEquals(2, manifest.files.size)
+
+        val progressUpdates = mutableListOf<Pair<Long, Long>>()
+        val dlBig = FerroDropClient.downloadFileFromPeer(
+            peerUrl = peerUrl,
+            file = manifest.files[0],
+            destDir = destDir,
+            pin = "7392",
+            connectionFactory = trackedFactory
+        ) { read, total ->
+            progressUpdates.add(read to total)
+        }
+        assertTrue(dlBig is DownloadResult.Success)
+        val savedBig = (dlBig as DownloadResult.Success).files.single()
+        // Filename sanitized against traversal
+        assertEquals("evil_name.bin", savedBig.name)
+        assertEquals(destDir.canonicalFile, File(savedBig.path).canonicalFile.parentFile)
+        assertArrayEquals(largePayload, File(savedBig.path).readBytes())
+        assertTrue(progressUpdates.isNotEmpty())
+        assertEquals(largePayload.size.toLong(), progressUpdates.last().first)
+
+        // Second download of same sanitized name produces unique file
+        val dlBigSecond = FerroDropClient.downloadFileFromPeer(
+            peerUrl = peerUrl,
+            file = manifest.files[0],
+            destDir = destDir,
+            pin = "7392",
+            connectionFactory = trackedFactory
+        )
+        assertTrue(dlBigSecond is DownloadResult.Success)
+        assertEquals("evil_name (1).bin", (dlBigSecond as DownloadResult.Success).files.single().name)
+
+        // connectionFactory was actually invoked for every scoped request
+        assertTrue(factoryCalls.get() >= 6)
+    }
+
+    @Test
+    fun ferroDropClient_downloadFileFromPeer_deletesPartialTempFileOnTruncatedStream() {
+        val truncServer = ServerSocket(0)
+        val worker = Thread {
+            runCatching {
+                truncServer.accept().use { sock ->
+                    sock.getInputStream()
+                    val head = (
+                        "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/octet-stream\r\n" +
+                            "Content-Length: 50000\r\n" +
+                            "Connection: close\r\n\r\n"
+                        ).toByteArray(StandardCharsets.US_ASCII)
+                    sock.getOutputStream().write(head)
+                    sock.getOutputStream().write(ByteArray(1024) { 0x42 })
+                    sock.getOutputStream().flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val res = FerroDropClient.downloadFileFromPeer(
+                peerUrl = "http://127.0.0.1:${truncServer.localPort}",
+                file = PeerRemoteFile("broken", "incomplete.bin", 50000L, "application/octet-stream"),
+                destDir = destDir
+            )
+            assertTrue(res is DownloadResult.Error)
+            val leftovers = destDir.listFiles().orEmpty()
+            assertTrue("Expected zero temp or final files, found ${leftovers.map { it.name }}", leftovers.isEmpty())
+        } finally {
+            runCatching { truncServer.close() }
+            worker.join(1000)
+        }
+    }
+
+    @Test
+    fun smartTransferOrchestrator_plansTransportOrderAndScopedConnectionLifecycle() {
+        val fullPayload = SmartDropPayload(
+            sessionId = "12345678",
+            deviceName = "Sender",
+            lanUrls = listOf("http://192.168.1.50:8765/", "ftp://ignored", "http://192.168.1.50:8765"),
+            hotspotSsid = "AndroidShare_12",
+            hotspotPassword = "secret",
+            hotspotUrl = "http://192.168.49.1:8765",
+            tunnelUrl = "https://abc.free.pinggy.net",
+            bleActive = true
+        )
+        val fullPlan = planTransportOrder(fullPayload, bleReady = true)
+        assertEquals(3, fullPlan.size)
+        assertEquals(
+            TransportPlanStep.LanProbe(listOf("http://192.168.1.50:8765")),
+            fullPlan[0]
+        )
+        assertEquals(
+            TransportPlanStep.DirectHotspotJoin("AndroidShare_12", "secret", "http://192.168.49.1:8765"),
+            fullPlan[1]
+        )
+        assertEquals(
+            TransportPlanStep.TunnelProbe("https://abc.free.pinggy.net"),
+            fullPlan[2]
+        )
+
+        val blePayload = SmartDropPayload(
+            sessionId = "12345678",
+            deviceName = "Sender",
+            lanUrls = listOf("http://192.168.1.50:8765"),
+            tunnelUrl = "https://abc.free.pinggy.net",
+            bleActive = true
+        )
+        val bleOnPlan = planTransportOrder(blePayload, bleReady = true)
+        assertEquals(
+            listOf(
+                TransportPlanStep.LanProbe(listOf("http://192.168.1.50:8765")),
+                TransportPlanStep.BleHotspotProbe("12345678"),
+                TransportPlanStep.TunnelProbe("https://abc.free.pinggy.net")
+            ),
+            bleOnPlan
+        )
+
+        val bleOffPlan = planTransportOrder(blePayload, bleReady = false)
+        assertEquals(
+            listOf(
+                TransportPlanStep.LanProbe(listOf("http://192.168.1.50:8765")),
+                TransportPlanStep.TunnelProbe("https://abc.free.pinggy.net")
+            ),
+            bleOffPlan
+        )
+
+        // payloadFromWebUrl classifies private IP vs public tunnel URL
+        val lanWeb = payloadFromWebUrl("http://192.168.1.20:8765/", pin = "1234")
+        assertEquals(listOf("http://192.168.1.20:8765"), lanWeb.lanUrls)
+        assertNull(lanWeb.tunnelUrl)
+        assertEquals("1234", lanWeb.pin)
+
+        val tunnelWeb = payloadFromWebUrl("https://xyz.free.pinggy.net", pin = null)
+        assertTrue(tunnelWeb.lanUrls.isEmpty())
+        assertEquals("https://xyz.free.pinggy.net", tunnelWeb.tunnelUrl)
+
+        // ScopedPeerConnection close() invokes cleanup exactly once
+        val cleanups = AtomicInteger(0)
+        val conn = ScopedPeerConnection(
+            kind = ResolvedTransportKind.HOTSPOT_LURING,
+            baseUrl = "http://192.168.49.1:8765",
+            pin = "1234",
+            hotspotSsid = "AndroidShare_12",
+            connectionFactory = null,
+            cleanupAction = { cleanups.incrementAndGet() }
+        )
+        conn.close()
+        conn.close()
+        assertEquals(1, cleanups.get())
+    }
+}

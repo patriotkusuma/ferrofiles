@@ -72,6 +72,31 @@ sealed class SendResult {
     data class Error(val message: String) : SendResult()
 }
 
+data class PeerRemoteFile(
+    val id: String,
+    val name: String,
+    val sizeBytes: Long,
+    val mimeType: String
+)
+
+data class PeerManifest(
+    val deviceName: String,
+    val pinRequired: Boolean,
+    val files: List<PeerRemoteFile>
+)
+
+sealed class ManifestResult {
+    data class Success(val manifest: PeerManifest) : ManifestResult()
+    data class PinRequired(val message: String = "PIN diperlukan oleh perangkat sumber") : ManifestResult()
+    data class Error(val message: String) : ManifestResult()
+}
+
+sealed class DownloadResult {
+    data class Success(val files: List<ReceivedDropFile>) : DownloadResult()
+    data class PinRequired(val message: String = "PIN diperlukan oleh perangkat sumber") : DownloadResult()
+    data class Error(val message: String) : DownloadResult()
+}
+
 sealed class HttpRangeResult {
     data object None : HttpRangeResult()
     data class Satisfiable(val start: Long, val endInclusive: Long) : HttpRangeResult() {
@@ -1254,17 +1279,270 @@ class FerroDropServer(
 
 /**
  * Pure JVM/Kotlin streaming HTTP client for direct device-to-device transfers
- * against another FerroDrop peer (`POST /api/upload`).
+ * against another FerroDrop peer (`GET /api/v1/manifest`, `GET /download/{id}`, `POST /api/upload`).
  */
 object FerroDropClient {
 
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 30_000
+    private const val MANIFEST_CONNECT_TIMEOUT_MS = 4_000
+    private const val MANIFEST_READ_TIMEOUT_MS = 8_000
+    private const val MIN_TIMEOUT_MS = 350
+
+    sealed class HeadProbeResult {
+        data object Authorized : HeadProbeResult()
+        data object PinRequired : HeadProbeResult()
+        data class Unreachable(val reason: String) : HeadProbeResult()
+    }
+
+    private fun openConn(
+        url: URL,
+        connectionFactory: ((URL) -> HttpURLConnection)?
+    ): HttpURLConnection = connectionFactory?.invoke(url) ?: (url.openConnection() as HttpURLConnection)
+
+    fun probeManifestHead(
+        peerUrl: String,
+        pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 400
+    ): HeadProbeResult {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) return HeadProbeResult.Unreachable("URL kosong")
+        val clampedTimeout = timeoutMs.coerceIn(MIN_TIMEOUT_MS, 15_000)
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/manifest"), connectionFactory).apply {
+                requestMethod = "HEAD"
+                useCaches = false
+                instanceFollowRedirects = false
+                connectTimeout = clampedTimeout
+                readTimeout = clampedTimeout
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+            }
+            val code = conn.responseCode
+            when (code) {
+                HttpURLConnection.HTTP_OK -> {
+                    runCatching { conn.inputStream?.close() }
+                    HeadProbeResult.Authorized
+                }
+                HttpURLConnection.HTTP_UNAUTHORIZED -> {
+                    runCatching { conn.errorStream?.close() }
+                    HeadProbeResult.PinRequired
+                }
+                else -> {
+                    runCatching { conn.errorStream?.close() }
+                    HeadProbeResult.Unreachable("HTTP $code")
+                }
+            }
+        } catch (e: IOException) {
+            HeadProbeResult.Unreachable(e.message ?: "Tidak dapat dijangkau")
+        } catch (t: Throwable) {
+            HeadProbeResult.Unreachable(t.message ?: "URL tidak valid")
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun fetchManifestFromPeer(
+        peerUrl: String,
+        pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        connectTimeoutMs: Int = MANIFEST_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = MANIFEST_READ_TIMEOUT_MS
+    ): ManifestResult {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) {
+            return ManifestResult.Error("URL perangkat tujuan tidak valid")
+        }
+        val clampedConnect = connectTimeoutMs.coerceIn(MIN_TIMEOUT_MS, 15_000)
+        val clampedRead = readTimeoutMs.coerceIn(MIN_TIMEOUT_MS, 30_000)
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/manifest"), connectionFactory).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = clampedConnect
+                readTimeout = clampedRead
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+            }
+
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                runCatching { conn.errorStream?.close() }
+                return ManifestResult.PinRequired()
+            }
+            if (code !in 200..299) {
+                val errText = runCatching {
+                    conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                return ManifestResult.Error(errText.ifBlank { "Gagal memuat daftar file (HTTP $code)" })
+            }
+
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            val root = FerroJson.parseObjectOrNull(body)
+                ?: return ManifestResult.Error("Format manifest perangkat tidak valid")
+
+            val deviceName = (root["deviceName"] as? String)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "FerroDrop Peer"
+            val pinRequired = (root["pinRequired"] as? Boolean) ?: false
+            val filesList = (root["files"] as? List<*>).orEmpty().mapNotNull { entry ->
+                @Suppress("UNCHECKED_CAST")
+                val obj = entry as? Map<String, Any?> ?: return@mapNotNull null
+                val id = (obj["id"] as? String)?.trim().orEmpty()
+                val name = (obj["name"] as? String)?.trim().orEmpty()
+                if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
+                val sizeBytes = (obj["size"] as? Number)?.toLong()
+                    ?: (obj["sizeBytes"] as? Number)?.toLong()
+                    ?: 0L
+                val mime = (obj["mimeType"] as? String)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: inferMimeType(name)
+                PeerRemoteFile(
+                    id = id,
+                    name = name,
+                    sizeBytes = sizeBytes.coerceAtLeast(0L),
+                    mimeType = mime
+                )
+            }
+
+            ManifestResult.Success(
+                PeerManifest(
+                    deviceName = deviceName,
+                    pinRequired = pinRequired,
+                    files = filesList
+                )
+            )
+        } catch (e: IOException) {
+            ManifestResult.Error("Gagal terhubung ke perangkat: ${e.message ?: "IO error"}")
+        } catch (t: Throwable) {
+            ManifestResult.Error("Gagal membaca manifest: ${t.message ?: "Kesalahan tidak diketahui"}")
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun downloadFileFromPeer(
+        peerUrl: String,
+        file: PeerRemoteFile,
+        destDir: File,
+        pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        onBytes: (Long, Long) -> Unit = { _, _ -> }
+    ): DownloadResult {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) {
+            return DownloadResult.Error("URL perangkat tujuan tidak valid")
+        }
+        if (file.id.isBlank()) {
+            return DownloadResult.Error("ID file tidak valid")
+        }
+
+        val clampedConnect = connectTimeoutMs.coerceIn(MIN_TIMEOUT_MS, 30_000)
+        val clampedRead = readTimeoutMs.coerceIn(1_000, 60_000)
+        destDir.mkdirs()
+
+        var conn: HttpURLConnection? = null
+        var tempFile: File? = null
+        return try {
+            val endpoint = URL("$baseUrl/download/${percentEncodeSegment(file.id)}")
+            conn = openConn(endpoint, connectionFactory).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = clampedConnect
+                readTimeout = clampedRead
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+            }
+
+            val code = conn.responseCode
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                runCatching { conn.errorStream?.close() }
+                return DownloadResult.PinRequired()
+            }
+            if (code !in 200..299) {
+                val errText = runCatching {
+                    conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                }.getOrNull().orEmpty()
+                return DownloadResult.Error("Gagal mengunduh ${file.name}: ${errText.ifBlank { "HTTP $code" }}")
+            }
+
+            val headerLen = conn.contentLengthLong
+            val expectedTotal = if (headerLen > 0L) headerLen else file.sizeBytes.coerceAtLeast(0L)
+            val part = File(destDir, ".part_${UUID.randomUUID()}")
+            tempFile = part
+
+            val buffer = ByteArray(FerroDropServer.IO_BUFFER_SIZE)
+            var downloaded = 0L
+            conn.inputStream.use { input ->
+                FileOutputStream(part).use { fos ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        fos.write(buffer, 0, read)
+                        downloaded += read
+                        onBytes(downloaded, expectedTotal)
+                    }
+                    fos.flush()
+                }
+            }
+
+            if (headerLen > 0L && downloaded != headerLen) {
+                runCatching { part.delete() }
+                return DownloadResult.Error("Unduhan ${file.name} terputus ($downloaded/$headerLen bytes)")
+            }
+
+            val safeName = sanitizeUploadFilename(file.name)
+            val target = ensureUniqueFile(destDir, safeName)
+            if (target.canonicalFile.parentFile != destDir.canonicalFile) {
+                runCatching { part.delete() }
+                return DownloadResult.Error("Nama file tujuan tidak valid")
+            }
+            if (!part.renameTo(target)) {
+                part.copyTo(target, overwrite = false)
+                part.delete()
+            }
+            tempFile = null
+
+            val saved = ReceivedDropFile(
+                id = UUID.randomUUID().toString(),
+                name = target.name,
+                path = target.absolutePath,
+                sizeBytes = target.length(),
+                mimeType = file.mimeType.ifBlank { inferMimeType(target.name) },
+                receivedAtEpochMs = System.currentTimeMillis()
+            )
+            DownloadResult.Success(listOf(saved))
+        } catch (e: IOException) {
+            runCatching { tempFile?.delete() }
+            DownloadResult.Error("Gagal mengunduh ${file.name}: ${e.message ?: "IO error"}")
+        } catch (t: Throwable) {
+            runCatching { tempFile?.delete() }
+            DownloadResult.Error("Gagal mengunduh ${file.name}: ${t.message ?: "Kesalahan tidak diketahui"}")
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
 
     fun sendFilesToPeer(
         peerUrl: String,
         files: List<File>,
         pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
         onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> }
     ): SendResult {
         val baseUrl = peerUrl.trim().trimEnd('/')
@@ -1277,7 +1555,7 @@ object FerroDropClient {
         }
 
         // Pre-flight PIN check avoids streaming large payloads before learning 401 Unauthorized
-        preflightCheckPin(baseUrl, pin)?.let { return it }
+        preflightCheckPin(baseUrl, pin, connectionFactory)?.let { return it }
 
         val total = validFiles.size
         val buffer = ByteArray(FerroDropServer.IO_BUFFER_SIZE)
@@ -1288,7 +1566,7 @@ object FerroDropClient {
             val endpoint = URL("$baseUrl/api/upload")
             var conn: HttpURLConnection? = null
             try {
-                conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                conn = openConn(endpoint, connectionFactory).apply {
                     requestMethod = "POST"
                     doOutput = true
                     useCaches = false
@@ -1348,28 +1626,14 @@ object FerroDropClient {
         return SendResult.Success(sentCount = validFiles.size, bytesSent = totalSent)
     }
 
-    private fun preflightCheckPin(baseUrl: String, pin: String?): SendResult? {
-        var conn: HttpURLConnection? = null
-        return try {
-            conn = (URL("$baseUrl/api/v1/manifest").openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                useCaches = false
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("Connection", "close")
-                if (!pin.isNullOrBlank()) {
-                    setRequestProperty("X-Ferro-Pin", pin.trim())
-                }
-            }
-            if (conn.responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
-                SendResult.PinRequired()
-            } else {
-                null
-            }
-        } catch (_: IOException) {
-            null
-        } finally {
-            runCatching { conn?.disconnect() }
+    private fun preflightCheckPin(
+        baseUrl: String,
+        pin: String?,
+        connectionFactory: ((URL) -> HttpURLConnection)?
+    ): SendResult? {
+        return when (probeManifestHead(baseUrl, pin, connectionFactory, timeoutMs = CONNECT_TIMEOUT_MS)) {
+            HeadProbeResult.PinRequired -> SendResult.PinRequired()
+            HeadProbeResult.Authorized, is HeadProbeResult.Unreachable -> null
         }
     }
 }

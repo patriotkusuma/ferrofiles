@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -23,7 +25,11 @@ import com.ferrofiles.app.R
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
 import com.ferrofiles.app.remote.RemoteServerConfig
+import com.ferrofiles.app.share.BleControlHandler
+import com.ferrofiles.app.share.BleHotspotResponse
+import com.ferrofiles.app.share.BleProximityManager
 import com.ferrofiles.app.share.CloudDropSummary
+import com.ferrofiles.app.share.DownloadResult
 import com.ferrofiles.app.share.FerroDropClient
 import com.ferrofiles.app.share.FerroDropCloudDrop
 import com.ferrofiles.app.share.FerroDropPeer
@@ -31,14 +37,28 @@ import com.ferrofiles.app.share.FerroDropServer
 import com.ferrofiles.app.share.FerroDropServerListener
 import com.ferrofiles.app.share.FerroDropTunnelManager
 import com.ferrofiles.app.share.HotspotCredentials
+import com.ferrofiles.app.share.HotspotJoinResult
+import com.ferrofiles.app.share.ManifestResult
 import com.ferrofiles.app.share.OfflineHotspotManager
+import com.ferrofiles.app.share.PeerRemoteFile
 import com.ferrofiles.app.share.ReceivedDropFile
+import com.ferrofiles.app.share.ResolvedTransportKind
+import com.ferrofiles.app.share.ScopedPeerConnection
 import com.ferrofiles.app.share.SendResult
 import com.ferrofiles.app.share.SharedDropItem
+import com.ferrofiles.app.share.SmartConnectOutcome
+import com.ferrofiles.app.share.SmartDropParseResult
+import com.ferrofiles.app.share.SmartDropPayload
+import com.ferrofiles.app.share.SmartTransferOrchestrator
 import com.ferrofiles.app.share.TunnelListener
+import com.ferrofiles.app.share.decodeSmartDropQr
 import com.ferrofiles.app.share.detectLanIpv4Addresses
+import com.ferrofiles.app.share.encodeSmartDropQr
+import com.ferrofiles.app.share.generateSmartSessionId
 import com.ferrofiles.app.share.inferCategoryLabel
 import com.ferrofiles.app.share.inferMimeType
+import com.ferrofiles.app.share.payloadFromWebUrl
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -50,13 +70,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+data class ConnectedPeerUiState(
+    val deviceName: String,
+    val transportKind: ResolvedTransportKind,
+    val baseUrl: String,
+    val pinRequired: Boolean,
+    val pinUsed: String?,
+    val files: List<PeerRemoteFile>,
+    val isBusy: Boolean = false,
+    val progressText: String = "",
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+    val manualWifiFallback: SmartConnectOutcome.ManualWifiFallbackRequired? = null,
+    val needsPinPrompt: Boolean = false
+)
 
 data class FerroDropState(
     val isRunning: Boolean = false,
@@ -94,7 +134,18 @@ data class FerroDropState(
     val isCloudUploading: Boolean = false,
     val cloudProgressText: String = "",
     val cloudLastSummary: CloudDropSummary? = null,
-    val cloudError: String? = null
+    val cloudError: String? = null,
+    // Batch 10 Smart Auto Mode (BLE + Smart QR + Auto AP/Tunnel + Receiver)
+    val smartAutoEnabled: Boolean = false,
+    val smartSessionId: String = "",
+    val smartBleActive: Boolean = false,
+    val smartBleStatus: String = "",
+    val smartQrString: String = "",
+    val isWifiConnected: Boolean = false,
+    val hasInternet: Boolean = false,
+    val smartAutoIncludeTunnel: Boolean = true,
+    val smartConnectStep: String = "",
+    val connectedPeer: ConnectedPeerUiState? = null
 )
 
 /**
@@ -163,7 +214,7 @@ class FerroDropService : Service() {
                     port = current.boundPort,
                     lastError = null,
                     dropDirectoryPath = dropDir.absolutePath
-                )
+                ).withSyncedSmartQr()
             }
             updateOngoingNotification(_state.value)
             return
@@ -178,7 +229,7 @@ class FerroDropService : Service() {
                 _state.update {
                     it.copy(
                         bytesSent = totalSent + clientBytesSentCounter.get(),
-                        bytesReceived = totalReceived
+                        bytesReceived = totalReceived + clientBytesReceivedCounter.get()
                     )
                 }
             }
@@ -232,7 +283,7 @@ class FerroDropService : Service() {
                     activeConnections = 0,
                     lastError = null,
                     dropDirectoryPath = dropDir.absolutePath
-                )
+                ).withSyncedSmartQr()
             }
 
             registerMdnsService(port, deviceLabel)
@@ -269,9 +320,19 @@ class FerroDropService : Service() {
         incrementalScanJob = null
         hotspotIpRefreshJob?.cancel()
         hotspotIpRefreshJob = null
+        smartAutoGeneration.incrementAndGet()
+        smartConnectGeneration.incrementAndGet()
+        smartConnectJob?.cancel()
+        smartConnectJob = null
+        smartDownloadJob?.cancel()
+        smartDownloadJob = null
+        bleProximityManager.stop()
+        closeActiveScopedConnection()
+        lastSmartPayload = null
         hotspotManager.stopHotspot()
         tunnelRequestGen.incrementAndGet()
         tunnelManager.stopTunnel()
+        notifyTunnelWaiters()
         unregisterMdnsService()
         releaseMulticastLock()
         activeServer?.stop()
@@ -292,7 +353,14 @@ class FerroDropService : Service() {
                 tunnelUrl = "",
                 tunnelProviderLabel = "",
                 tunnelIsPublicFree = false,
-                tunnelError = null
+                tunnelError = null,
+                smartAutoEnabled = false,
+                smartSessionId = "",
+                smartBleActive = false,
+                smartBleStatus = "",
+                smartQrString = "",
+                smartConnectStep = "",
+                connectedPeer = null
             )
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -399,6 +467,8 @@ class FerroDropService : Service() {
                 "FerroDrop • Internet Tunnel Aktif"
             state.isHotspotRunning && state.hotspotSsid.isNotBlank() ->
                 "FerroDrop • Hotspot Luring (${state.hotspotSsid})"
+            state.smartAutoEnabled ->
+                "FerroDrop • Smart Auto Aktif"
             state.url.isNotBlank() ->
                 "FerroDrop Aktif • ${state.url}"
             else ->
@@ -456,9 +526,19 @@ class FerroDropService : Service() {
         incrementalScanJob = null
         hotspotIpRefreshJob?.cancel()
         hotspotIpRefreshJob = null
+        smartAutoGeneration.incrementAndGet()
+        smartConnectGeneration.incrementAndGet()
+        smartConnectJob?.cancel()
+        smartConnectJob = null
+        smartDownloadJob?.cancel()
+        smartDownloadJob = null
+        bleProximityManager.stop()
+        closeActiveScopedConnection()
+        lastSmartPayload = null
         hotspotManager.stopHotspot()
         tunnelRequestGen.incrementAndGet()
         tunnelManager.stopTunnel()
+        notifyTunnelWaiters()
         unregisterMdnsService()
         releaseMulticastLock()
         activeServer?.stop()
@@ -480,7 +560,14 @@ class FerroDropService : Service() {
                 tunnelUrl = "",
                 tunnelProviderLabel = "",
                 tunnelIsPublicFree = false,
-                tunnelError = null
+                tunnelError = null,
+                smartAutoEnabled = false,
+                smartSessionId = "",
+                smartBleActive = false,
+                smartBleStatus = "",
+                smartQrString = "",
+                smartConnectStep = "",
+                connectedPeer = null
             )
         }
         super.onDestroy()
@@ -506,11 +593,24 @@ class FerroDropService : Service() {
 
         private val companionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val clientBytesSentCounter = AtomicLong(0L)
+        private val clientBytesReceivedCounter = AtomicLong(0L)
         private val hotspotManager = OfflineHotspotManager()
         private val tunnelManager = FerroDropTunnelManager()
+        private val bleProximityManager = BleProximityManager()
         private val tunnelRequestGen = AtomicLong(0L)
+        private val smartAutoGeneration = AtomicLong(0L)
+        private val smartConnectGeneration = AtomicLong(0L)
+        private val tunnelWaitLatches = CopyOnWriteArrayList<CountDownLatch>()
         private var hotspotIpRefreshJob: Job? = null
         private var cloudUploadJob: Job? = null
+        private var smartConnectJob: Job? = null
+        private var smartDownloadJob: Job? = null
+
+        @Volatile
+        private var activeScopedConnection: ScopedPeerConnection? = null
+
+        @Volatile
+        private var lastSmartPayload: SmartDropPayload? = null
 
         // Serialized mDNS peer discovery state
         private var discoveryNsdManager: NsdManager? = null
@@ -895,7 +995,7 @@ class FerroDropService : Service() {
         fun regeneratePin() {
             val nextPin = FerroDropServer.generatePin()
             _state.update { prev ->
-                prev.copy(pinCode = nextPin)
+                prev.copy(pinCode = nextPin).withSyncedSmartQr()
             }
             activeServer?.setPin(_state.value.pinEnabled, nextPin)
             notifyRefreshIfRunning()
@@ -910,20 +1010,28 @@ class FerroDropService : Service() {
                         pinEnabled = true,
                         pinCode = currentPin,
                         peerSendStatus = "PIN 4-digit wajib aktif saat Internet Tunnel menyala"
-                    )
+                    ).withSyncedSmartQr()
                 }
                 activeServer?.setPin(true, currentPin)
                 notifyRefreshIfRunning()
                 return
             }
             _state.update { prev ->
-                prev.copy(pinEnabled = enabled, pinCode = currentPin)
+                prev.copy(pinEnabled = enabled, pinCode = currentPin).withSyncedSmartQr()
             }
             activeServer?.setPin(enabled, currentPin)
             notifyRefreshIfRunning()
         }
 
         fun startOfflineHotspot(context: Context) {
+            startOfflineHotspotInternal(context)
+        }
+
+        private fun startOfflineHotspotInternal(
+            context: Context,
+            onStartedReady: ((HotspotCredentials, String) -> Unit)? = null,
+            onFailure: ((String) -> Unit)? = null
+        ) {
             val appCtx = context.applicationContext
             appContextRef = appCtx
             _state.update { it.copy(hotspotError = null) }
@@ -931,12 +1039,14 @@ class FerroDropService : Service() {
             companionScope.launch {
                 val port = ensureServerRunningAndAwaitPort(appCtx)
                 if (port == null || port <= 0) {
+                    val errMsg = "Server lokal FerroDrop belum siap. Coba nyalakan kembali."
                     _state.update {
                         it.copy(
                             isHotspotRunning = false,
-                            hotspotError = "Server lokal FerroDrop belum siap. Coba nyalakan kembali."
-                        )
+                            hotspotError = errMsg
+                        ).withSyncedSmartQr()
                     }
+                    onFailure?.invoke(errMsg)
                     return@launch
                 }
 
@@ -951,22 +1061,29 @@ class FerroDropService : Service() {
                                     hotspotPassword = credentials.passphrase,
                                     hotspotWifiQr = credentials.wifiQrPayload,
                                     hotspotError = null
-                                )
+                                ).withSyncedSmartQr()
                             }
                             refreshServerUrls(preferHotspot = true)
                             hotspotIpRefreshJob?.cancel()
                             hotspotIpRefreshJob = companionScope.launch {
-                                delay(600)
+                                repeat(10) {
+                                    if (!_state.value.isHotspotRunning) return@launch
+                                    val foundHotspotIp = detectLanIpv4Addresses(preferHotspot = true)
+                                        .any { it.priority < 0 }
+                                    if (foundHotspotIp) {
+                                        refreshServerUrls(preferHotspot = true)
+                                        val resolvedUrl = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                                        onStartedReady?.invoke(credentials, resolvedUrl)
+                                        return@launch
+                                    }
+                                    delay(180)
+                                }
                                 if (_state.value.isHotspotRunning) {
                                     refreshServerUrls(preferHotspot = true)
-                                }
-                                val foundHotspotIp = detectLanIpv4Addresses(preferHotspot = true)
-                                    .any { it.priority < 0 }
-                                if (!foundHotspotIp && _state.value.isHotspotRunning) {
-                                    delay(1200)
-                                    if (_state.value.isHotspotRunning) {
-                                        refreshServerUrls(preferHotspot = true)
-                                    }
+                                    val fallbackUrl = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                                    onStartedReady?.invoke(credentials, fallbackUrl)
+                                } else {
+                                    onFailure?.invoke("Hotspot Luring berhenti sebelum siap.")
                                 }
                             }
                         }
@@ -980,9 +1097,10 @@ class FerroDropService : Service() {
                                     hotspotSsid = "",
                                     hotspotPassword = "",
                                     hotspotWifiQr = ""
-                                )
+                                ).withSyncedSmartQr()
                             }
                             refreshServerUrls(preferHotspot = false)
+                            onFailure?.invoke(reason ?: "Hotspot Luring dihentikan.")
                         }
 
                         override fun onHotspotFailed(message: String, reasonCode: Int?) {
@@ -995,9 +1113,10 @@ class FerroDropService : Service() {
                                     hotspotPassword = "",
                                     hotspotWifiQr = "",
                                     hotspotError = message
-                                )
+                                ).withSyncedSmartQr()
                             }
                             refreshServerUrls(preferHotspot = false)
+                            onFailure?.invoke(message)
                         }
                     }
                 )
@@ -1015,7 +1134,7 @@ class FerroDropService : Service() {
                     hotspotPassword = "",
                     hotspotWifiQr = "",
                     hotspotError = null
-                )
+                ).withSyncedSmartQr()
             }
             refreshServerUrls(preferHotspot = false)
         }
@@ -1112,8 +1231,9 @@ class FerroDropService : Service() {
                     tunnelProviderLabel = "",
                     tunnelIsPublicFree = false,
                     tunnelError = null
-                )
+                ).withSyncedSmartQr()
             }
+            notifyTunnelWaiters()
             notifyRefreshIfRunning()
         }
 
@@ -1177,7 +1297,7 @@ class FerroDropService : Service() {
         private fun enforcePinEnabledBeforeTunnel(): String {
             val activePin = _state.value.pinCode.ifBlank { FerroDropServer.generatePin() }
             _state.update { prev ->
-                prev.copy(pinEnabled = true, pinCode = activePin)
+                prev.copy(pinEnabled = true, pinCode = activePin).withSyncedSmartQr()
             }
             activeServer?.setPin(true, activePin)
             notifyRefreshIfRunning()
@@ -1210,7 +1330,7 @@ class FerroDropService : Service() {
                     url = primary,
                     alternateUrls = urls.drop(1),
                     port = srv.boundPort
-                )
+                ).withSyncedSmartQr()
             }
             notifyRefreshIfRunning()
         }
@@ -1223,7 +1343,7 @@ class FerroDropService : Service() {
                         it.copy(
                             tunnelState = "CONNECTING",
                             tunnelError = null
-                        )
+                        ).withSyncedSmartQr()
                     }
                     notifyRefreshIfRunning()
                 }
@@ -1237,8 +1357,9 @@ class FerroDropService : Service() {
                             tunnelProviderLabel = providerLabel,
                             tunnelIsPublicFree = isPublicFree,
                             tunnelError = null
-                        )
+                        ).withSyncedSmartQr()
                     }
+                    notifyTunnelWaiters()
                     notifyRefreshIfRunning()
                 }
 
@@ -1249,8 +1370,9 @@ class FerroDropService : Service() {
                             tunnelState = "ERROR",
                             tunnelUrl = "",
                             tunnelError = message
-                        )
+                        ).withSyncedSmartQr()
                     }
+                    notifyTunnelWaiters()
                     notifyRefreshIfRunning()
                 }
 
@@ -1263,11 +1385,1155 @@ class FerroDropService : Service() {
                             tunnelUrl = "",
                             tunnelProviderLabel = if (keepError) prev.tunnelProviderLabel else "",
                             tunnelIsPublicFree = if (keepError) prev.tunnelIsPublicFree else false
-                        )
+                        ).withSyncedSmartQr()
                     }
+                    notifyTunnelWaiters()
                     notifyRefreshIfRunning()
                 }
             }
+
+        private fun notifyTunnelWaiters() {
+            tunnelWaitLatches.forEach { it.countDown() }
+        }
+
+        fun setSmartAutoIncludeTunnel(context: Context, includeTunnel: Boolean) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            _state.update {
+                it.copy(smartAutoIncludeTunnel = includeTunnel).withSyncedSmartQr()
+            }
+            if (!_state.value.smartAutoEnabled) return
+
+            if (includeTunnel && _state.value.hasInternet) {
+                togglePin(true)
+                val ts = _state.value.tunnelState
+                if (ts != "ACTIVE" && ts != "CONNECTING") {
+                    startPinggyTunnel(appCtx)
+                }
+            } else if (!includeTunnel) {
+                val ts = _state.value.tunnelState
+                if (ts == "ACTIVE" || ts == "CONNECTING") {
+                    stopTunnel()
+                }
+            }
+        }
+
+        fun startSmartAuto(context: Context) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val gen = smartAutoGeneration.incrementAndGet()
+            val sessionId = generateSmartSessionId()
+            val (wifiConnected, internetAvailable) = inspectNetworkCapabilities(appCtx)
+            val includeTunnel = _state.value.smartAutoIncludeTunnel
+
+            _state.update {
+                it.copy(
+                    smartAutoEnabled = true,
+                    smartSessionId = sessionId,
+                    smartBleActive = false,
+                    smartBleStatus = "Menyiapkan Smart Auto...",
+                    isWifiConnected = wifiConnected,
+                    hasInternet = internetAvailable
+                ).withSyncedSmartQr()
+            }
+
+            companionScope.launch {
+                val port = ensureServerRunningAndAwaitPort(appCtx)
+                if (gen != smartAutoGeneration.get()) return@launch
+                if (port == null || port <= 0) {
+                    _state.update {
+                        it.copy(
+                            smartAutoEnabled = false,
+                            smartSessionId = "",
+                            smartBleActive = false,
+                            smartBleStatus = "",
+                            smartQrString = "",
+                            lastError = "Gagal memulai server lokal FerroDrop."
+                        )
+                    }
+                    return@launch
+                }
+
+                _state.update { it.withSyncedSmartQr() }
+
+                if (!wifiConnected && !internetAvailable && !_state.value.isHotspotRunning) {
+                    startOfflineHotspotInternal(appCtx)
+                } else if (internetAvailable && includeTunnel) {
+                    togglePin(true)
+                    val ts = _state.value.tunnelState
+                    if (ts != "ACTIVE" && ts != "CONNECTING") {
+                        startPinggyTunnel(appCtx)
+                    }
+                }
+
+                startBleAdvertisingIfReady(appCtx, sessionId, gen)
+            }
+        }
+
+        fun stopSmartAuto() {
+            smartAutoGeneration.incrementAndGet()
+            bleProximityManager.stop()
+            _state.update {
+                it.copy(
+                    smartAutoEnabled = false,
+                    smartSessionId = "",
+                    smartBleActive = false,
+                    smartBleStatus = "",
+                    smartQrString = ""
+                )
+            }
+            notifyRefreshIfRunning()
+        }
+
+        fun refreshSmartBleIfEnabled(context: Context) {
+            val appCtx = context.applicationContext
+            val st = _state.value
+            if (!st.smartAutoEnabled || st.smartSessionId.isBlank() || st.smartBleActive) return
+            startBleAdvertisingIfReady(appCtx, st.smartSessionId, smartAutoGeneration.get())
+        }
+
+        private fun startBleAdvertisingIfReady(
+            appCtx: Context,
+            sessionId: String,
+            gen: Long
+        ) {
+            if (gen != smartAutoGeneration.get()) return
+            val hasPerms = BleProximityManager.hasSenderBlePermissions(appCtx)
+            val btOn = BleProximityManager.isBluetoothReady(appCtx)
+            if (!hasPerms || !btOn) {
+                val msg = when {
+                    !hasPerms -> "Izin Bluetooth belum diberikan (Wi-Fi/QR/Tunnel tetap aktif)"
+                    else -> "Bluetooth nonaktif (Wi-Fi/QR/Tunnel tetap aktif)"
+                }
+                _state.update {
+                    it.copy(
+                        smartBleActive = false,
+                        smartBleStatus = msg
+                    ).withSyncedSmartQr()
+                }
+                return
+            }
+
+            bleProximityManager.startAdvertisingAndGatt(
+                context = appCtx,
+                sessionId = sessionId,
+                handler = createBleControlHandler(appCtx, gen)
+            )
+        }
+
+        private fun createBleControlHandler(appCtx: Context, smartGen: Long): BleControlHandler =
+            object : BleControlHandler {
+                override fun onAdvertisingStarted() {
+                    if (smartGen != smartAutoGeneration.get()) return
+                    _state.update {
+                        it.copy(
+                            smartBleActive = true,
+                            smartBleStatus = "BLE Radar aktif & siap ditemukan"
+                        ).withSyncedSmartQr()
+                    }
+                }
+
+                override fun onAdvertisingFailed(reason: String) {
+                    if (smartGen != smartAutoGeneration.get()) return
+                    _state.update {
+                        it.copy(
+                            smartBleActive = false,
+                            smartBleStatus = reason
+                        ).withSyncedSmartQr()
+                    }
+                }
+
+                override fun onRequestHotspot(): BleHotspotResponse {
+                    if (smartGen != smartAutoGeneration.get()) {
+                        return BleHotspotResponse.Error("Sesi Smart Share sudah berhenti.")
+                    }
+                    val existingCreds = hotspotManager.currentCredentials()
+                    if (hotspotManager.isHotspotActive() && existingCreds != null) {
+                        val port = runBlocking { ensureServerRunningAndAwaitPort(appCtx) }
+                        if (port == null || port <= 0) {
+                            return BleHotspotResponse.Error("Server lokal FerroDrop belum siap.")
+                        }
+                        refreshServerUrls(preferHotspot = true)
+                        val url = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                        return if (url.isNotBlank()) {
+                            BleHotspotResponse.Hotspot(existingCreds.ssid, existingCreds.passphrase, url)
+                        } else {
+                            BleHotspotResponse.Error("URL Hotspot belum tersedia.")
+                        }
+                    }
+
+                    val latch = CountDownLatch(1)
+                    val replyRef = AtomicReference<BleHotspotResponse?>(null)
+                    startOfflineHotspotInternal(
+                        context = appCtx,
+                        onStartedReady = { creds, url ->
+                            if (url.isNotBlank()) {
+                                replyRef.compareAndSet(
+                                    null,
+                                    BleHotspotResponse.Hotspot(creds.ssid, creds.passphrase, url)
+                                )
+                            } else {
+                                replyRef.compareAndSet(
+                                    null,
+                                    BleHotspotResponse.Error("URL Hotspot Luring belum siap.")
+                                )
+                            }
+                            latch.countDown()
+                        },
+                        onFailure = { message ->
+                            replyRef.compareAndSet(null, BleHotspotResponse.Error(message))
+                            latch.countDown()
+                        }
+                    )
+                    val completed = runCatching { latch.await(9, TimeUnit.SECONDS) }.getOrDefault(false)
+                    return if (completed) {
+                        replyRef.get() ?: BleHotspotResponse.Error("Gagal menyiapkan Hotspot Luring.")
+                    } else {
+                        BleHotspotResponse.Error("Waktu tunggu menyalakan Hotspot Luring habis.")
+                    }
+                }
+
+                override fun onRequestTunnel(): BleHotspotResponse {
+                    if (smartGen != smartAutoGeneration.get()) {
+                        return BleHotspotResponse.Error("Sesi Smart Share sudah berhenti.")
+                    }
+                    val cur = _state.value
+                    if (cur.tunnelState == "ACTIVE" && cur.tunnelUrl.isNotBlank()) {
+                        return BleHotspotResponse.Lan(cur.tunnelUrl)
+                    }
+                    val (_, internetNow) = inspectNetworkCapabilities(appCtx)
+                    if (!internetNow) {
+                        return BleHotspotResponse.Error("Pengirim tidak memiliki koneksi internet.")
+                    }
+
+                    val latch = CountDownLatch(1)
+                    tunnelWaitLatches.add(latch)
+                    try {
+                        if (_state.value.tunnelState != "CONNECTING" && _state.value.tunnelState != "ACTIVE") {
+                            startPinggyTunnel(appCtx)
+                        }
+                        val afterStart = _state.value
+                        if (afterStart.tunnelState == "ACTIVE" && afterStart.tunnelUrl.isNotBlank()) {
+                            return BleHotspotResponse.Lan(afterStart.tunnelUrl)
+                        }
+                        runCatching { latch.await(9, TimeUnit.SECONDS) }
+                        val latest = _state.value
+                        return when {
+                            latest.tunnelState == "ACTIVE" && latest.tunnelUrl.isNotBlank() ->
+                                BleHotspotResponse.Lan(latest.tunnelUrl)
+                            !latest.tunnelError.isNullOrBlank() ->
+                                BleHotspotResponse.Error(latest.tunnelError)
+                            else ->
+                                BleHotspotResponse.Error("Internet Tunnel belum siap.")
+                        }
+                    } finally {
+                        tunnelWaitLatches.remove(latch)
+                    }
+                }
+
+                override fun onStatusRequest(): BleHotspotResponse {
+                    val creds = hotspotManager.currentCredentials()
+                    if (hotspotManager.isHotspotActive() && creds != null) {
+                        val url = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                        if (url.isNotBlank()) {
+                            return BleHotspotResponse.Hotspot(creds.ssid, creds.passphrase, url)
+                        }
+                    }
+                    val st = _state.value
+                    if (st.isRunning && st.url.isNotBlank()) {
+                        return BleHotspotResponse.Lan(st.url)
+                    }
+                    return BleHotspotResponse.Busy
+                }
+            }
+
+        private fun inspectNetworkCapabilities(context: Context): Pair<Boolean, Boolean> {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false to false
+            val active = cm.activeNetwork
+            val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+            val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            return isWifi to hasInternet
+        }
+
+        private fun FerroDropState.withSyncedSmartQr(): FerroDropState {
+            if (!smartAutoEnabled || smartSessionId.isBlank()) {
+                return if (smartQrString.isEmpty()) this else copy(smartQrString = "")
+            }
+            val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+            val allUrls = (listOf(url) + alternateUrls).filter { it.isNotBlank() }.distinct()
+            val hotspotReady = isHotspotRunning && hotspotSsid.isNotBlank()
+            val hotspotEndpoint = if (hotspotReady) url.takeIf { it.isNotBlank() } else null
+            val lanUrls = if (hotspotEndpoint != null) {
+                allUrls.filterNot { it == hotspotEndpoint }
+            } else {
+                allUrls
+            }
+            val activeTunnel = if (tunnelState == "ACTIVE" && tunnelUrl.isNotBlank()) tunnelUrl else null
+            val payload = SmartDropPayload(
+                version = 1,
+                sessionId = smartSessionId,
+                deviceName = deviceLabel,
+                pin = if (pinEnabled && pinCode.isNotBlank()) pinCode else null,
+                lanUrls = lanUrls,
+                hotspotSsid = if (hotspotReady) hotspotSsid else null,
+                hotspotPassword = if (hotspotReady) hotspotPassword else null,
+                hotspotUrl = hotspotEndpoint,
+                tunnelUrl = activeTunnel,
+                bleActive = smartBleActive
+            )
+            return copy(smartQrString = encodeSmartDropQr(payload))
+        }
+
+        fun connectFromScannedQr(
+            context: Context,
+            rawQr: String,
+            pinOverride: String? = null
+        ) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val gen = smartConnectGeneration.incrementAndGet()
+            smartConnectJob?.cancel()
+            smartConnectJob = null
+            smartDownloadJob?.cancel()
+            smartDownloadJob = null
+            closeActiveScopedConnection()
+
+            when (val parsed = decodeSmartDropQr(rawQr)) {
+                is SmartDropParseResult.SmartPayload -> {
+                    connectSmartPayloadInternal(appCtx, gen, parsed.payload, pinOverride)
+                }
+
+                is SmartDropParseResult.WebUrl -> {
+                    val payload = payloadFromWebUrl(parsed.url, parsed.pin)
+                    connectSmartPayloadInternal(
+                        appCtx,
+                        gen,
+                        payload,
+                        pinOverride ?: parsed.pin
+                    )
+                }
+
+                is SmartDropParseResult.WifiCredentials -> {
+                    connectWifiCredentialsInternal(appCtx, gen, parsed.ssid, parsed.password)
+                }
+
+                is SmartDropParseResult.Unsupported -> {
+                    lastSmartPayload = null
+                    _state.update {
+                        it.copy(
+                            smartConnectStep = "",
+                            connectedPeer = ConnectedPeerUiState(
+                                deviceName = "QR Tidak Didukung",
+                                transportKind = ResolvedTransportKind.LAN,
+                                baseUrl = "",
+                                pinRequired = false,
+                                pinUsed = null,
+                                files = emptyList(),
+                                errorMessage = "Format QR / tautan tidak dikenali. Gunakan QR FerroDrop, Wi-Fi, atau link http(s)."
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        fun retryConnectedPeerWithPin(context: Context, pin: String) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val cleanPin = pin.trim()
+            if (cleanPin.isEmpty()) return
+
+            val existingConn = activeScopedConnection
+            val currentPeer = _state.value.connectedPeer
+            val gen = smartConnectGeneration.get()
+
+            if (existingConn != null && existingConn.baseUrl.isNotBlank() && currentPeer != null) {
+                smartConnectJob?.cancel()
+                _state.update {
+                    it.copy(
+                        smartConnectStep = "Memverifikasi PIN...",
+                        connectedPeer = currentPeer.copy(
+                            isBusy = true,
+                            needsPinPrompt = false,
+                            errorMessage = null,
+                            progressText = "Memverifikasi PIN..."
+                        )
+                    )
+                }
+                smartConnectJob = companionScope.launch {
+                    val manifestRes = FerroDropClient.fetchManifestFromPeer(
+                        peerUrl = existingConn.baseUrl,
+                        pin = cleanPin,
+                        connectionFactory = existingConn.connectionFactory
+                    )
+                    if (gen != smartConnectGeneration.get()) return@launch
+                    when (manifestRes) {
+                        is ManifestResult.Success -> {
+                            val updatedConn = ScopedPeerConnection(
+                                kind = existingConn.kind,
+                                baseUrl = existingConn.baseUrl,
+                                pin = cleanPin,
+                                hotspotSsid = existingConn.hotspotSsid,
+                                connectionFactory = existingConn.connectionFactory,
+                                cleanupAction = { existingConn.close() }
+                            )
+                            activeScopedConnection = updatedConn
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = manifestRes.manifest.deviceName.ifBlank { currentPeer.deviceName },
+                                        transportKind = updatedConn.kind,
+                                        baseUrl = updatedConn.baseUrl,
+                                        pinRequired = manifestRes.manifest.pinRequired,
+                                        pinUsed = cleanPin,
+                                        files = manifestRes.manifest.files,
+                                        statusMessage = "Terhubung via ${updatedConn.kind.label} • ${manifestRes.manifest.files.size} file siap"
+                                    )
+                                )
+                            }
+                        }
+
+                        is ManifestResult.PinRequired -> {
+                            _state.update { st ->
+                                st.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = st.connectedPeer?.copy(
+                                        isBusy = false,
+                                        progressText = "",
+                                        needsPinPrompt = true,
+                                        errorMessage = "PIN tidak cocok. Coba masukkan kembali."
+                                    )
+                                )
+                            }
+                        }
+
+                        is ManifestResult.Error -> {
+                            _state.update { st ->
+                                st.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = st.connectedPeer?.copy(
+                                        isBusy = false,
+                                        progressText = "",
+                                        needsPinPrompt = false,
+                                        errorMessage = manifestRes.message
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            val payload = lastSmartPayload ?: return
+            val nextGen = smartConnectGeneration.incrementAndGet()
+            closeActiveScopedConnection()
+            connectSmartPayloadInternal(appCtx, nextGen, payload, cleanPin)
+        }
+
+        fun dismissConnectedPeerPinPrompt() {
+            val peer = _state.value.connectedPeer ?: return
+            if (peer.files.isEmpty() && peer.pinUsed.isNullOrBlank()) {
+                disconnectConnectedPeer()
+            } else {
+                _state.update { st ->
+                    st.copy(connectedPeer = st.connectedPeer?.copy(needsPinPrompt = false))
+                }
+            }
+        }
+
+        fun retryConnectedPeerAfterManualWifi(context: Context) {
+            val payload = lastSmartPayload ?: return
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val gen = smartConnectGeneration.incrementAndGet()
+            smartConnectJob?.cancel()
+            smartDownloadJob?.cancel()
+            closeActiveScopedConnection()
+            connectSmartPayloadInternal(appCtx, gen, payload, payload.pin)
+        }
+
+        fun refreshConnectedPeerManifest() {
+            val conn = activeScopedConnection ?: return
+            if (conn.baseUrl.isBlank()) return
+            val gen = smartConnectGeneration.get()
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        isBusy = true,
+                        errorMessage = null,
+                        progressText = "Memperbarui daftar file..."
+                    )
+                )
+            }
+            companionScope.launch {
+                val res = FerroDropClient.fetchManifestFromPeer(
+                    peerUrl = conn.baseUrl,
+                    pin = conn.pin,
+                    connectionFactory = conn.connectionFactory
+                )
+                if (gen != smartConnectGeneration.get()) return@launch
+                when (res) {
+                    is ManifestResult.Success -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    deviceName = res.manifest.deviceName.ifBlank { st.connectedPeer.deviceName },
+                                    pinRequired = res.manifest.pinRequired,
+                                    files = res.manifest.files,
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = null,
+                                    statusMessage = "Daftar file diperbarui (${res.manifest.files.size} file)"
+                                )
+                            )
+                        }
+                    }
+
+                    is ManifestResult.PinRequired -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    needsPinPrompt = true
+                                )
+                            )
+                        }
+                    }
+
+                    is ManifestResult.Error -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = res.message
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        fun downloadSingleFromConnectedPeer(context: Context, file: PeerRemoteFile) {
+            downloadFilesFromConnectedPeer(context, listOf(file))
+        }
+
+        fun downloadAllFromConnectedPeer(context: Context) {
+            val files = _state.value.connectedPeer?.files.orEmpty()
+            if (files.isEmpty()) return
+            downloadFilesFromConnectedPeer(context, files)
+        }
+
+        private fun downloadFilesFromConnectedPeer(
+            context: Context,
+            targets: List<PeerRemoteFile>
+        ) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val conn = activeScopedConnection ?: return
+            val peer = _state.value.connectedPeer ?: return
+            if (conn.baseUrl.isBlank() || targets.isEmpty() || peer.isBusy) return
+
+            val gen = smartConnectGeneration.get()
+            val dropDir = resolveDropDirectory(appCtx)
+
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        isBusy = true,
+                        errorMessage = null,
+                        statusMessage = null,
+                        progressText = "Menyiapkan unduhan ${targets.size} file..."
+                    )
+                )
+            }
+
+            smartDownloadJob = companionScope.launch {
+                var completedCount = 0
+                val totalCount = targets.size
+                for ((index, remoteFile) in targets.withIndex()) {
+                    if (gen != smartConnectGeneration.get()) return@launch
+                    val res = FerroDropClient.downloadFileFromPeer(
+                        peerUrl = conn.baseUrl,
+                        file = remoteFile,
+                        destDir = dropDir,
+                        pin = conn.pin,
+                        connectionFactory = conn.connectionFactory
+                    ) { read, total ->
+                        if (gen != smartConnectGeneration.get()) return@downloadFileFromPeer
+                        val pct = if (total > 0L) ((read * 100L) / total).toInt().coerceIn(0, 100) else -1
+                        val progressLabel = if (pct >= 0) {
+                            "Mengunduh ${index + 1}/$totalCount: ${remoteFile.name} ($pct%)"
+                        } else {
+                            "Mengunduh ${index + 1}/$totalCount: ${remoteFile.name}"
+                        }
+                        _state.update { st ->
+                            st.copy(connectedPeer = st.connectedPeer?.copy(progressText = progressLabel))
+                        }
+                    }
+
+                    if (gen != smartConnectGeneration.get()) return@launch
+                    when (res) {
+                        is DownloadResult.Success -> {
+                            completedCount += res.files.size
+                            val addedBytes = res.files.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+                            val totalClientRecv = clientBytesReceivedCounter.addAndGet(addedBytes)
+                            val serverRecv = activeServer?.bytesReceived ?: 0L
+                            _state.update { prev ->
+                                val merged = (res.files + prev.receivedFiles)
+                                    .distinctBy { it.path }
+                                    .sortedByDescending { it.receivedAtEpochMs }
+                                prev.copy(
+                                    receivedFiles = merged,
+                                    bytesReceived = serverRecv + totalClientRecv
+                                )
+                            }
+                            if (res.files.isNotEmpty()) {
+                                MediaScannerConnection.scanFile(
+                                    appCtx,
+                                    res.files.map { it.path }.toTypedArray(),
+                                    res.files.map { it.mimeType }.toTypedArray(),
+                                    null
+                                )
+                            }
+                        }
+
+                        is DownloadResult.PinRequired -> {
+                            _state.update { st ->
+                                st.copy(
+                                    connectedPeer = st.connectedPeer?.copy(
+                                        isBusy = false,
+                                        progressText = "",
+                                        needsPinPrompt = true,
+                                        errorMessage = "PIN diperlukan atau telah berubah."
+                                    )
+                                )
+                            }
+                            return@launch
+                        }
+
+                        is DownloadResult.Error -> {
+                            _state.update { st ->
+                                st.copy(
+                                    connectedPeer = st.connectedPeer?.copy(
+                                        isBusy = false,
+                                        progressText = "",
+                                        errorMessage = res.message
+                                    )
+                                )
+                            }
+                            return@launch
+                        }
+                    }
+                }
+
+                if (completedCount > 0) {
+                    runCatching { FerroCoreBridge.scanStorage(dropDir.absolutePath) }
+                }
+                _state.update { st ->
+                    st.copy(
+                        connectedPeer = st.connectedPeer?.copy(
+                            isBusy = false,
+                            progressText = "",
+                            errorMessage = null,
+                            statusMessage = "Berhasil mengunduh $completedCount file ke Downloads/FerroFiles Drop"
+                        )
+                    )
+                }
+            }
+        }
+
+        fun sendQueueToConnectedPeer(context: Context) {
+            appContextRef = context.applicationContext
+            val conn = activeScopedConnection ?: return
+            val peer = _state.value.connectedPeer ?: return
+            val queue = _state.value.sharedFiles
+            if (conn.baseUrl.isBlank() || peer.isBusy) return
+            if (queue.isEmpty()) {
+                _state.update { st ->
+                    st.copy(
+                        connectedPeer = st.connectedPeer?.copy(
+                            errorMessage = "Antrean kirim kosong. Tambahkan file terlebih dahulu."
+                        )
+                    )
+                }
+                return
+            }
+
+            val gen = smartConnectGeneration.get()
+            val files = queue.map { File(it.path) }
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        isBusy = true,
+                        errorMessage = null,
+                        statusMessage = null,
+                        progressText = "Mengirim ${files.size} file ke ${peer.deviceName}..."
+                    )
+                )
+            }
+
+            smartDownloadJob = companionScope.launch {
+                val res = FerroDropClient.sendFilesToPeer(
+                    peerUrl = conn.baseUrl,
+                    files = files,
+                    pin = conn.pin,
+                    connectionFactory = conn.connectionFactory
+                ) { done, total, currentName ->
+                    if (gen != smartConnectGeneration.get()) return@sendFilesToPeer
+                    _state.update { st ->
+                        st.copy(
+                            connectedPeer = st.connectedPeer?.copy(
+                                progressText = "Mengirim $done/$total: $currentName"
+                            )
+                        )
+                    }
+                }
+                if (gen != smartConnectGeneration.get()) return@launch
+                when (res) {
+                    is SendResult.Success -> {
+                        val totalClientSent = clientBytesSentCounter.addAndGet(res.bytesSent)
+                        val serverSent = activeServer?.bytesSent ?: 0L
+                        _state.update { st ->
+                            st.copy(
+                                bytesSent = serverSent + totalClientSent,
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = null,
+                                    statusMessage = "Berhasil mengirim ${res.sentCount} file ke ${peer.deviceName}"
+                                )
+                            )
+                        }
+                    }
+
+                    is SendResult.PinRequired -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    needsPinPrompt = true,
+                                    errorMessage = "PIN diperlukan untuk mengirim ke ${peer.deviceName}"
+                                )
+                            )
+                        }
+                    }
+
+                    is SendResult.Error -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = res.message
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        fun disconnectConnectedPeer() {
+            smartConnectGeneration.incrementAndGet()
+            smartConnectJob?.cancel()
+            smartConnectJob = null
+            smartDownloadJob?.cancel()
+            smartDownloadJob = null
+            closeActiveScopedConnection()
+            lastSmartPayload = null
+            _state.update {
+                it.copy(
+                    smartConnectStep = "",
+                    connectedPeer = null
+                )
+            }
+        }
+
+        private fun connectSmartPayloadInternal(
+            appCtx: Context,
+            gen: Long,
+            payload: SmartDropPayload,
+            pinOverride: String?
+        ) {
+            lastSmartPayload = payload
+            _state.update {
+                it.copy(
+                    smartConnectStep = "Menganalisis jalur koneksi tercepat...",
+                    connectedPeer = null
+                )
+            }
+            smartConnectJob = companionScope.launch {
+                try {
+                    val outcome = SmartTransferOrchestrator.resolveAndConnect(
+                        context = appCtx,
+                        payload = payload,
+                        pinOverride = pinOverride
+                    ) { step ->
+                        if (gen == smartConnectGeneration.get()) {
+                            _state.update { it.copy(smartConnectStep = step) }
+                        }
+                    }
+
+                    if (gen != smartConnectGeneration.get()) {
+                        when (outcome) {
+                            is SmartConnectOutcome.Connected -> outcome.connection.close()
+                            is SmartConnectOutcome.PinRequired -> outcome.connection.close()
+                            else -> Unit
+                        }
+                        return@launch
+                    }
+
+                    when (outcome) {
+                        is SmartConnectOutcome.Connected -> {
+                            val conn = outcome.connection
+                            activeScopedConnection = conn
+                            _state.update {
+                                it.copy(smartConnectStep = "Mengambil daftar file dari ${payload.deviceName.ifBlank { conn.baseUrl }}...")
+                            }
+                            when (val manifestRes = FerroDropClient.fetchManifestFromPeer(
+                                peerUrl = conn.baseUrl,
+                                pin = conn.pin,
+                                connectionFactory = conn.connectionFactory
+                            )) {
+                                is ManifestResult.Success -> {
+                                    if (gen != smartConnectGeneration.get()) return@launch
+                                    val displayName = manifestRes.manifest.deviceName
+                                        .ifBlank { payload.deviceName.ifBlank { "FerroDrop Peer" } }
+                                    _state.update {
+                                        it.copy(
+                                            smartConnectStep = "",
+                                            connectedPeer = ConnectedPeerUiState(
+                                                deviceName = displayName,
+                                                transportKind = conn.kind,
+                                                baseUrl = conn.baseUrl,
+                                                pinRequired = manifestRes.manifest.pinRequired,
+                                                pinUsed = conn.pin,
+                                                files = manifestRes.manifest.files,
+                                                statusMessage = "Terhubung via ${conn.kind.label} • ${manifestRes.manifest.files.size} file siap"
+                                            )
+                                        )
+                                    }
+                                }
+
+                                is ManifestResult.PinRequired -> {
+                                    if (gen != smartConnectGeneration.get()) return@launch
+                                    _state.update {
+                                        it.copy(
+                                            smartConnectStep = "",
+                                            connectedPeer = ConnectedPeerUiState(
+                                                deviceName = payload.deviceName.ifBlank { conn.baseUrl },
+                                                transportKind = conn.kind,
+                                                baseUrl = conn.baseUrl,
+                                                pinRequired = true,
+                                                pinUsed = null,
+                                                files = emptyList(),
+                                                needsPinPrompt = true,
+                                                errorMessage = if (!conn.pin.isNullOrBlank()) {
+                                                    "PIN tidak cocok. Silakan masukkan kembali."
+                                                } else {
+                                                    null
+                                                }
+                                            )
+                                        )
+                                    }
+                                }
+
+                                is ManifestResult.Error -> {
+                                    if (gen != smartConnectGeneration.get()) return@launch
+                                    closeActiveScopedConnection()
+                                    _state.update {
+                                        it.copy(
+                                            smartConnectStep = "",
+                                            connectedPeer = ConnectedPeerUiState(
+                                                deviceName = payload.deviceName.ifBlank { "FerroDrop Peer" },
+                                                transportKind = conn.kind,
+                                                baseUrl = conn.baseUrl,
+                                                pinRequired = false,
+                                                pinUsed = null,
+                                                files = emptyList(),
+                                                errorMessage = manifestRes.message
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        is SmartConnectOutcome.PinRequired -> {
+                            activeScopedConnection = outcome.connection
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = payload.deviceName.ifBlank { outcome.baseUrl },
+                                        transportKind = outcome.kind,
+                                        baseUrl = outcome.baseUrl,
+                                        pinRequired = true,
+                                        pinUsed = null,
+                                        files = emptyList(),
+                                        statusMessage = outcome.message,
+                                        needsPinPrompt = true
+                                    )
+                                )
+                            }
+                        }
+
+                        is SmartConnectOutcome.ManualWifiFallbackRequired -> {
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = payload.deviceName.ifBlank { outcome.ssid },
+                                        transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                        baseUrl = outcome.url,
+                                        pinRequired = false,
+                                        pinUsed = null,
+                                        files = emptyList(),
+                                        errorMessage = outcome.reason,
+                                        manualWifiFallback = outcome
+                                    )
+                                )
+                            }
+                        }
+
+                        is SmartConnectOutcome.Error -> {
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = payload.deviceName.ifBlank { "FerroDrop Peer" },
+                                        transportKind = ResolvedTransportKind.LAN,
+                                        baseUrl = "",
+                                        pinRequired = false,
+                                        pinUsed = null,
+                                        files = emptyList(),
+                                        errorMessage = outcome.message
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (gen == smartConnectGeneration.get()) {
+                        _state.update {
+                            it.copy(
+                                smartConnectStep = "",
+                                connectedPeer = ConnectedPeerUiState(
+                                    deviceName = payload.deviceName.ifBlank { "FerroDrop Peer" },
+                                    transportKind = ResolvedTransportKind.LAN,
+                                    baseUrl = "",
+                                    pinRequired = false,
+                                    pinUsed = null,
+                                    files = emptyList(),
+                                    errorMessage = t.localizedMessage ?: "Gagal menyambungkan Smart Auto."
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun connectWifiCredentialsInternal(
+            appCtx: Context,
+            gen: Long,
+            ssid: String,
+            password: String
+        ) {
+            _state.update {
+                it.copy(
+                    smartConnectStep = "Menyambungkan ke Wi-Fi $ssid...",
+                    connectedPeer = null
+                )
+            }
+            smartConnectJob = companionScope.launch {
+                when (val join = SmartTransferOrchestrator.connectToHotspotNetwork(appCtx, ssid, password)) {
+                    is HotspotJoinResult.Connected -> {
+                        if (gen != smartConnectGeneration.get()) {
+                            join.cleanupAction()
+                            return@launch
+                        }
+                        val candidateUrls = listOf(
+                            "http://192.168.49.1:${FerroDropServer.DEFAULT_PORT}",
+                            "http://192.168.43.1:${FerroDropServer.DEFAULT_PORT}",
+                            "http://192.168.137.1:${FerroDropServer.DEFAULT_PORT}"
+                        )
+                        var matchedUrl: String? = null
+                        var requiresPin = false
+                        for (candidate in candidateUrls) {
+                            when (FerroDropClient.probeManifestHead(candidate, null, join.connectionFactory, 700)) {
+                                FerroDropClient.HeadProbeResult.Authorized -> {
+                                    matchedUrl = candidate
+                                    requiresPin = false
+                                    break
+                                }
+                                FerroDropClient.HeadProbeResult.PinRequired -> {
+                                    matchedUrl = candidate
+                                    requiresPin = true
+                                    break
+                                }
+                                is FerroDropClient.HeadProbeResult.Unreachable -> Unit
+                            }
+                        }
+                        if (gen != smartConnectGeneration.get()) {
+                            join.cleanupAction()
+                            return@launch
+                        }
+                        val conn = ScopedPeerConnection(
+                            kind = ResolvedTransportKind.HOTSPOT_LURING,
+                            baseUrl = matchedUrl.orEmpty(),
+                            pin = null,
+                            hotspotSsid = join.ssid,
+                            connectionFactory = join.connectionFactory,
+                            cleanupAction = join.cleanupAction
+                        )
+                        activeScopedConnection = conn
+                        if (matchedUrl == null) {
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = join.ssid,
+                                        transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                        baseUrl = "",
+                                        pinRequired = false,
+                                        pinUsed = null,
+                                        files = emptyList(),
+                                        statusMessage = "Tersambung ke Wi-Fi ${join.ssid}. Pindai QR FerroDrop untuk membuka file."
+                                    )
+                                )
+                            }
+                            return@launch
+                        }
+                        if (requiresPin) {
+                            _state.update {
+                                it.copy(
+                                    smartConnectStep = "",
+                                    connectedPeer = ConnectedPeerUiState(
+                                        deviceName = join.ssid,
+                                        transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                        baseUrl = matchedUrl,
+                                        pinRequired = true,
+                                        pinUsed = null,
+                                        files = emptyList(),
+                                        needsPinPrompt = true
+                                    )
+                                )
+                            }
+                            return@launch
+                        }
+                        when (val manifestRes = FerroDropClient.fetchManifestFromPeer(matchedUrl, null, join.connectionFactory)) {
+                            is ManifestResult.Success -> {
+                                _state.update {
+                                    it.copy(
+                                        smartConnectStep = "",
+                                        connectedPeer = ConnectedPeerUiState(
+                                            deviceName = manifestRes.manifest.deviceName.ifBlank { join.ssid },
+                                            transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                            baseUrl = matchedUrl,
+                                            pinRequired = manifestRes.manifest.pinRequired,
+                                            pinUsed = null,
+                                            files = manifestRes.manifest.files,
+                                            statusMessage = "Terhubung via Hotspot Auto • ${manifestRes.manifest.files.size} file siap"
+                                        )
+                                    )
+                                }
+                            }
+                            is ManifestResult.PinRequired -> {
+                                _state.update {
+                                    it.copy(
+                                        smartConnectStep = "",
+                                        connectedPeer = ConnectedPeerUiState(
+                                            deviceName = join.ssid,
+                                            transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                            baseUrl = matchedUrl,
+                                            pinRequired = true,
+                                            pinUsed = null,
+                                            files = emptyList(),
+                                            needsPinPrompt = true
+                                        )
+                                    )
+                                }
+                            }
+                            is ManifestResult.Error -> {
+                                _state.update {
+                                    it.copy(
+                                        smartConnectStep = "",
+                                        connectedPeer = ConnectedPeerUiState(
+                                            deviceName = join.ssid,
+                                            transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                            baseUrl = matchedUrl,
+                                            pinRequired = false,
+                                            pinUsed = null,
+                                            files = emptyList(),
+                                            errorMessage = manifestRes.message
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is HotspotJoinResult.ManualFallbackRequired -> {
+                        if (gen != smartConnectGeneration.get()) return@launch
+                        _state.update {
+                            it.copy(
+                                smartConnectStep = "",
+                                connectedPeer = ConnectedPeerUiState(
+                                    deviceName = join.ssid,
+                                    transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                    baseUrl = "",
+                                    pinRequired = false,
+                                    pinUsed = null,
+                                    files = emptyList(),
+                                    errorMessage = join.reason,
+                                    manualWifiFallback = SmartConnectOutcome.ManualWifiFallbackRequired(
+                                        ssid = join.ssid,
+                                        password = join.password,
+                                        url = "",
+                                        reason = join.reason
+                                    )
+                                )
+                            )
+                        }
+                    }
+
+                    is HotspotJoinResult.Failed -> {
+                        if (gen != smartConnectGeneration.get()) return@launch
+                        _state.update {
+                            it.copy(
+                                smartConnectStep = "",
+                                connectedPeer = ConnectedPeerUiState(
+                                    deviceName = ssid,
+                                    transportKind = ResolvedTransportKind.HOTSPOT_LURING,
+                                    baseUrl = "",
+                                    pinRequired = false,
+                                    pinUsed = null,
+                                    files = emptyList(),
+                                    errorMessage = join.reason
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun closeActiveScopedConnection() {
+            val conn = activeScopedConnection
+            activeScopedConnection = null
+            runCatching { conn?.close() }
+        }
 
         fun refreshReceivedFiles(context: Context? = appContextRef) {
             val dropDir = resolveDropDirectory(context)
