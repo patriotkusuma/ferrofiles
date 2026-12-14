@@ -22,13 +22,20 @@ import com.ferrofiles.app.MainActivity
 import com.ferrofiles.app.R
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
+import com.ferrofiles.app.remote.RemoteServerConfig
+import com.ferrofiles.app.share.CloudDropSummary
 import com.ferrofiles.app.share.FerroDropClient
+import com.ferrofiles.app.share.FerroDropCloudDrop
 import com.ferrofiles.app.share.FerroDropPeer
 import com.ferrofiles.app.share.FerroDropServer
 import com.ferrofiles.app.share.FerroDropServerListener
+import com.ferrofiles.app.share.FerroDropTunnelManager
+import com.ferrofiles.app.share.HotspotCredentials
+import com.ferrofiles.app.share.OfflineHotspotManager
 import com.ferrofiles.app.share.ReceivedDropFile
 import com.ferrofiles.app.share.SendResult
 import com.ferrofiles.app.share.SharedDropItem
+import com.ferrofiles.app.share.TunnelListener
 import com.ferrofiles.app.share.detectLanIpv4Addresses
 import com.ferrofiles.app.share.inferCategoryLabel
 import com.ferrofiles.app.share.inferMimeType
@@ -70,7 +77,24 @@ data class FerroDropState(
     val isSendingToPeer: Boolean = false,
     val sendProgressText: String? = null,
     val peerSendStatus: String? = null,
-    val pendingPinPeer: FerroDropPeer? = null
+    val pendingPinPeer: FerroDropPeer? = null,
+    // Mode Luring (Offline Hotspot AP)
+    val isHotspotRunning: Boolean = false,
+    val hotspotSsid: String = "",
+    val hotspotPassword: String = "",
+    val hotspotWifiQr: String = "",
+    val hotspotError: String? = null,
+    // Mode Internet (JSch Reverse Tunnel)
+    val tunnelState: String = "IDLE",
+    val tunnelUrl: String = "",
+    val tunnelProviderLabel: String = "",
+    val tunnelIsPublicFree: Boolean = false,
+    val tunnelError: String? = null,
+    // Async Cloud / SFTP / WebDAV Drop
+    val isCloudUploading: Boolean = false,
+    val cloudProgressText: String = "",
+    val cloudLastSummary: CloudDropSummary? = null,
+    val cloudError: String? = null
 )
 
 /**
@@ -125,11 +149,12 @@ class FerroDropService : Service() {
         loadExistingReceivedFiles(dropDir)
 
         val current = activeServer
+        val preferHotspot = _state.value.isHotspotRunning
         if (current != null && current.isRunning) {
             current.setSharedFiles(_state.value.sharedFiles)
-            current.updatePinConfig(_state.value.pinEnabled, _state.value.pinCode)
-            val urls = current.allLanUrls()
-            val primary = current.primaryLanUrl()
+            current.setPin(_state.value.pinEnabled, _state.value.pinCode)
+            val urls = current.allLanUrls(preferHotspot = preferHotspot)
+            val primary = current.primaryLanUrl(preferHotspot = preferHotspot)
             _state.update {
                 it.copy(
                     isRunning = true,
@@ -194,8 +219,9 @@ class FerroDropService : Service() {
         try {
             val port = server.start()
             activeServer = server
-            val urls = server.allLanUrls()
-            val primary = server.primaryLanUrl()
+            val preferHotspot = _state.value.isHotspotRunning
+            val urls = server.allLanUrls(preferHotspot = preferHotspot)
+            val primary = server.primaryLanUrl(preferHotspot = preferHotspot)
 
             _state.update {
                 it.copy(
@@ -241,6 +267,11 @@ class FerroDropService : Service() {
     private fun shutdownServerAndStop(startId: Int? = null) {
         incrementalScanJob?.cancel()
         incrementalScanJob = null
+        hotspotIpRefreshJob?.cancel()
+        hotspotIpRefreshJob = null
+        hotspotManager.stopHotspot()
+        tunnelRequestGen.incrementAndGet()
+        tunnelManager.stopTunnel()
         unregisterMdnsService()
         releaseMulticastLock()
         activeServer?.stop()
@@ -251,7 +282,17 @@ class FerroDropService : Service() {
                 url = "",
                 alternateUrls = emptyList(),
                 port = 0,
-                activeConnections = 0
+                activeConnections = 0,
+                isHotspotRunning = false,
+                hotspotSsid = "",
+                hotspotPassword = "",
+                hotspotWifiQr = "",
+                hotspotError = null,
+                tunnelState = "IDLE",
+                tunnelUrl = "",
+                tunnelProviderLabel = "",
+                tunnelIsPublicFree = false,
+                tunnelError = null
             )
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -353,13 +394,23 @@ class FerroDropService : Service() {
 
     private fun updateOngoingNotification(state: FerroDropState) {
         val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-        val title = if (state.url.isNotBlank()) {
-            "FerroDrop Aktif • ${state.url}"
-        } else {
-            "FerroDrop Aktif"
+        val title = when {
+            state.tunnelState == "ACTIVE" && state.tunnelUrl.isNotBlank() ->
+                "FerroDrop • Internet Tunnel Aktif"
+            state.isHotspotRunning && state.hotspotSsid.isNotBlank() ->
+                "FerroDrop • Hotspot Luring (${state.hotspotSsid})"
+            state.url.isNotBlank() ->
+                "FerroDrop Aktif • ${state.url}"
+            else ->
+                "FerroDrop Aktif"
         }
         val pinInfo = if (state.pinEnabled) " • PIN ${state.pinCode}" else ""
-        val content = "${state.sharedFiles.size} dibagikan • ${state.receivedFiles.size} diterima$pinInfo"
+        val tunnelDetail = if (state.tunnelState == "ACTIVE" && state.tunnelUrl.isNotBlank()) {
+            "${state.tunnelUrl} • "
+        } else {
+            ""
+        }
+        val content = "$tunnelDetail${state.sharedFiles.size} dibagikan • ${state.receivedFiles.size} diterima$pinInfo"
         mgr.notify(NOTIF_ID, buildNotification(title = title, content = content))
     }
 
@@ -403,6 +454,11 @@ class FerroDropService : Service() {
     override fun onDestroy() {
         incrementalScanJob?.cancel()
         incrementalScanJob = null
+        hotspotIpRefreshJob?.cancel()
+        hotspotIpRefreshJob = null
+        hotspotManager.stopHotspot()
+        tunnelRequestGen.incrementAndGet()
+        tunnelManager.stopTunnel()
         unregisterMdnsService()
         releaseMulticastLock()
         activeServer?.stop()
@@ -414,7 +470,17 @@ class FerroDropService : Service() {
                 url = "",
                 alternateUrls = emptyList(),
                 port = 0,
-                activeConnections = 0
+                activeConnections = 0,
+                isHotspotRunning = false,
+                hotspotSsid = "",
+                hotspotPassword = "",
+                hotspotWifiQr = "",
+                hotspotError = null,
+                tunnelState = "IDLE",
+                tunnelUrl = "",
+                tunnelProviderLabel = "",
+                tunnelIsPublicFree = false,
+                tunnelError = null
             )
         }
         super.onDestroy()
@@ -440,6 +506,11 @@ class FerroDropService : Service() {
 
         private val companionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val clientBytesSentCounter = AtomicLong(0L)
+        private val hotspotManager = OfflineHotspotManager()
+        private val tunnelManager = FerroDropTunnelManager()
+        private val tunnelRequestGen = AtomicLong(0L)
+        private var hotspotIpRefreshJob: Job? = null
+        private var cloudUploadJob: Job? = null
 
         // Serialized mDNS peer discovery state
         private var discoveryNsdManager: NsdManager? = null
@@ -826,18 +897,377 @@ class FerroDropService : Service() {
             _state.update { prev ->
                 prev.copy(pinCode = nextPin)
             }
-            activeServer?.updatePinConfig(_state.value.pinEnabled, nextPin)
+            activeServer?.setPin(_state.value.pinEnabled, nextPin)
             notifyRefreshIfRunning()
         }
 
         fun togglePin(enabled: Boolean = !_state.value.pinEnabled) {
+            val tunnelBusy = _state.value.tunnelState == "ACTIVE" || _state.value.tunnelState == "CONNECTING"
             val currentPin = _state.value.pinCode.ifBlank { FerroDropServer.generatePin() }
+            if (!enabled && tunnelBusy) {
+                _state.update { prev ->
+                    prev.copy(
+                        pinEnabled = true,
+                        pinCode = currentPin,
+                        peerSendStatus = "PIN 4-digit wajib aktif saat Internet Tunnel menyala"
+                    )
+                }
+                activeServer?.setPin(true, currentPin)
+                notifyRefreshIfRunning()
+                return
+            }
             _state.update { prev ->
                 prev.copy(pinEnabled = enabled, pinCode = currentPin)
             }
-            activeServer?.updatePinConfig(enabled, currentPin)
+            activeServer?.setPin(enabled, currentPin)
             notifyRefreshIfRunning()
         }
+
+        fun startOfflineHotspot(context: Context) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            _state.update { it.copy(hotspotError = null) }
+
+            companionScope.launch {
+                val port = ensureServerRunningAndAwaitPort(appCtx)
+                if (port == null || port <= 0) {
+                    _state.update {
+                        it.copy(
+                            isHotspotRunning = false,
+                            hotspotError = "Server lokal FerroDrop belum siap. Coba nyalakan kembali."
+                        )
+                    }
+                    return@launch
+                }
+
+                hotspotManager.startHotspot(
+                    context = appCtx,
+                    listener = object : OfflineHotspotManager.HotspotListener {
+                        override fun onHotspotStarted(credentials: HotspotCredentials) {
+                            _state.update {
+                                it.copy(
+                                    isHotspotRunning = true,
+                                    hotspotSsid = credentials.ssid,
+                                    hotspotPassword = credentials.passphrase,
+                                    hotspotWifiQr = credentials.wifiQrPayload,
+                                    hotspotError = null
+                                )
+                            }
+                            refreshServerUrls(preferHotspot = true)
+                            hotspotIpRefreshJob?.cancel()
+                            hotspotIpRefreshJob = companionScope.launch {
+                                delay(600)
+                                if (_state.value.isHotspotRunning) {
+                                    refreshServerUrls(preferHotspot = true)
+                                }
+                                val foundHotspotIp = detectLanIpv4Addresses(preferHotspot = true)
+                                    .any { it.priority < 0 }
+                                if (!foundHotspotIp && _state.value.isHotspotRunning) {
+                                    delay(1200)
+                                    if (_state.value.isHotspotRunning) {
+                                        refreshServerUrls(preferHotspot = true)
+                                    }
+                                }
+                            }
+                        }
+
+                        override fun onHotspotStopped(reason: String?) {
+                            hotspotIpRefreshJob?.cancel()
+                            hotspotIpRefreshJob = null
+                            _state.update {
+                                it.copy(
+                                    isHotspotRunning = false,
+                                    hotspotSsid = "",
+                                    hotspotPassword = "",
+                                    hotspotWifiQr = ""
+                                )
+                            }
+                            refreshServerUrls(preferHotspot = false)
+                        }
+
+                        override fun onHotspotFailed(message: String, reasonCode: Int?) {
+                            hotspotIpRefreshJob?.cancel()
+                            hotspotIpRefreshJob = null
+                            _state.update {
+                                it.copy(
+                                    isHotspotRunning = false,
+                                    hotspotSsid = "",
+                                    hotspotPassword = "",
+                                    hotspotWifiQr = "",
+                                    hotspotError = message
+                                )
+                            }
+                            refreshServerUrls(preferHotspot = false)
+                        }
+                    }
+                )
+            }
+        }
+
+        fun stopOfflineHotspot() {
+            hotspotIpRefreshJob?.cancel()
+            hotspotIpRefreshJob = null
+            hotspotManager.stopHotspot()
+            _state.update {
+                it.copy(
+                    isHotspotRunning = false,
+                    hotspotSsid = "",
+                    hotspotPassword = "",
+                    hotspotWifiQr = "",
+                    hotspotError = null
+                )
+            }
+            refreshServerUrls(preferHotspot = false)
+        }
+
+        fun startPinggyTunnel(context: Context, customToken: String? = null) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val reqGen = tunnelRequestGen.incrementAndGet()
+            val enforcedPin = enforcePinEnabledBeforeTunnel()
+
+            _state.update {
+                it.copy(
+                    tunnelState = "CONNECTING",
+                    tunnelUrl = "",
+                    tunnelProviderLabel = if (customToken.isNullOrBlank()) "Pinggy Public (Gratis)" else "Pinggy Pro",
+                    tunnelIsPublicFree = customToken.isNullOrBlank(),
+                    tunnelError = null
+                )
+            }
+
+            companionScope.launch {
+                val port = ensureServerRunningAndAwaitPort(appCtx)
+                if (reqGen != tunnelRequestGen.get()) return@launch
+                if (port == null || port <= 0) {
+                    _state.update {
+                        it.copy(
+                            tunnelState = "ERROR",
+                            tunnelUrl = "",
+                            tunnelError = "Gagal memulai server lokal FerroDrop untuk tunnel"
+                        )
+                    }
+                    return@launch
+                }
+                activeServer?.setPin(true, enforcedPin)
+                tunnelManager.startPinggyTunnel(
+                    localPort = port,
+                    token = customToken?.trim()?.takeIf { it.isNotEmpty() },
+                    listener = createTunnelListener(reqGen)
+                )
+            }
+        }
+
+        fun startCustomSshTunnel(
+            context: Context,
+            config: RemoteServerConfig,
+            remotePort: Int = FerroDropTunnelManager.DEFAULT_CUSTOM_REMOTE_PORT
+        ) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val reqGen = tunnelRequestGen.incrementAndGet()
+            val enforcedPin = enforcePinEnabledBeforeTunnel()
+            val label = config.name.trim().ifBlank { config.hostOrEndpoint }.let { "SSH VPS • $it" }
+
+            _state.update {
+                it.copy(
+                    tunnelState = "CONNECTING",
+                    tunnelUrl = "",
+                    tunnelProviderLabel = label,
+                    tunnelIsPublicFree = false,
+                    tunnelError = null
+                )
+            }
+
+            companionScope.launch {
+                val port = ensureServerRunningAndAwaitPort(appCtx)
+                if (reqGen != tunnelRequestGen.get()) return@launch
+                if (port == null || port <= 0) {
+                    _state.update {
+                        it.copy(
+                            tunnelState = "ERROR",
+                            tunnelUrl = "",
+                            tunnelError = "Gagal memulai server lokal FerroDrop untuk tunnel SSH"
+                        )
+                    }
+                    return@launch
+                }
+                activeServer?.setPin(true, enforcedPin)
+                tunnelManager.startCustomSshTunnel(
+                    localPort = port,
+                    config = config,
+                    remotePort = remotePort,
+                    listener = createTunnelListener(reqGen)
+                )
+            }
+        }
+
+        fun stopTunnel() {
+            tunnelRequestGen.incrementAndGet()
+            tunnelManager.stopTunnel()
+            _state.update {
+                it.copy(
+                    tunnelState = "IDLE",
+                    tunnelUrl = "",
+                    tunnelProviderLabel = "",
+                    tunnelIsPublicFree = false,
+                    tunnelError = null
+                )
+            }
+            notifyRefreshIfRunning()
+        }
+
+        fun uploadQueueToCloud(config: RemoteServerConfig) {
+            val items = _state.value.sharedFiles
+            if (items.isEmpty()) {
+                _state.update {
+                    it.copy(
+                        isCloudUploading = false,
+                        cloudProgressText = "",
+                        cloudError = "Antrean kirim kosong. Tambahkan file terlebih dahulu."
+                    )
+                }
+                return
+            }
+            if (_state.value.isCloudUploading) return
+
+            _state.update {
+                it.copy(
+                    isCloudUploading = true,
+                    cloudProgressText = "Menghubungkan ke ${config.name.ifBlank { config.protocol.label }}...",
+                    cloudLastSummary = null,
+                    cloudError = null
+                )
+            }
+
+            cloudUploadJob = companionScope.launch {
+                val result = FerroDropCloudDrop.uploadQueueToRemote(
+                    config = config,
+                    items = items
+                ) { done, total, currentName ->
+                    _state.update {
+                        it.copy(cloudProgressText = "Mengunggah $done/$total: $currentName")
+                    }
+                }
+                result.fold(
+                    onSuccess = { summary ->
+                        _state.update {
+                            it.copy(
+                                isCloudUploading = false,
+                                cloudProgressText = "",
+                                cloudLastSummary = summary,
+                                cloudError = null
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _state.update {
+                            it.copy(
+                                isCloudUploading = false,
+                                cloudProgressText = "",
+                                cloudError = err.localizedMessage?.takeIf { m -> m.isNotBlank() }
+                                    ?: "Gagal mengunggah antrean ke server remote"
+                            )
+                        }
+                    }
+                )
+            }
+        }
+
+        private fun enforcePinEnabledBeforeTunnel(): String {
+            val activePin = _state.value.pinCode.ifBlank { FerroDropServer.generatePin() }
+            _state.update { prev ->
+                prev.copy(pinEnabled = true, pinCode = activePin)
+            }
+            activeServer?.setPin(true, activePin)
+            notifyRefreshIfRunning()
+            return activePin
+        }
+
+        private suspend fun ensureServerRunningAndAwaitPort(context: Context): Int? {
+            val existing = activeServer
+            if (existing != null && existing.isRunning && existing.boundPort > 0) {
+                return existing.boundPort
+            }
+            start(context)
+            repeat(100) {
+                val srv = activeServer
+                if (srv != null && srv.isRunning && srv.boundPort > 0) {
+                    return srv.boundPort
+                }
+                delay(50)
+            }
+            return activeServer?.takeIf { it.isRunning && it.boundPort > 0 }?.boundPort
+        }
+
+        private fun refreshServerUrls(preferHotspot: Boolean) {
+            val srv = activeServer ?: return
+            if (!srv.isRunning || srv.boundPort <= 0) return
+            val urls = srv.allLanUrls(preferHotspot = preferHotspot)
+            val primary = srv.primaryLanUrl(preferHotspot = preferHotspot)
+            _state.update {
+                it.copy(
+                    url = primary,
+                    alternateUrls = urls.drop(1),
+                    port = srv.boundPort
+                )
+            }
+            notifyRefreshIfRunning()
+        }
+
+        private fun createTunnelListener(requestGeneration: Long): TunnelListener =
+            object : TunnelListener {
+                override fun onConnecting() {
+                    if (requestGeneration != tunnelRequestGen.get()) return
+                    _state.update {
+                        it.copy(
+                            tunnelState = "CONNECTING",
+                            tunnelError = null
+                        )
+                    }
+                    notifyRefreshIfRunning()
+                }
+
+                override fun onConnected(url: String, providerLabel: String, isPublicFree: Boolean) {
+                    if (requestGeneration != tunnelRequestGen.get()) return
+                    _state.update {
+                        it.copy(
+                            tunnelState = "ACTIVE",
+                            tunnelUrl = url,
+                            tunnelProviderLabel = providerLabel,
+                            tunnelIsPublicFree = isPublicFree,
+                            tunnelError = null
+                        )
+                    }
+                    notifyRefreshIfRunning()
+                }
+
+                override fun onError(message: String) {
+                    if (requestGeneration != tunnelRequestGen.get()) return
+                    _state.update {
+                        it.copy(
+                            tunnelState = "ERROR",
+                            tunnelUrl = "",
+                            tunnelError = message
+                        )
+                    }
+                    notifyRefreshIfRunning()
+                }
+
+                override fun onClosed(reason: String) {
+                    if (requestGeneration != tunnelRequestGen.get()) return
+                    _state.update { prev ->
+                        val keepError = prev.tunnelState == "ERROR"
+                        prev.copy(
+                            tunnelState = if (keepError) "ERROR" else "IDLE",
+                            tunnelUrl = "",
+                            tunnelProviderLabel = if (keepError) prev.tunnelProviderLabel else "",
+                            tunnelIsPublicFree = if (keepError) prev.tunnelIsPublicFree else false
+                        )
+                    }
+                    notifyRefreshIfRunning()
+                }
+            }
 
         fun refreshReceivedFiles(context: Context? = appContextRef) {
             val dropDir = resolveDropDirectory(context)

@@ -150,6 +150,10 @@ class FerroDropServer(
         }
     }
 
+    fun setPin(enabled: Boolean, code: String = pinCode) {
+        updatePinConfig(enabled, code)
+    }
+
     fun setSharedFiles(items: List<SharedDropItem>) {
         sharedItems.clear()
         sharedItems.addAll(items)
@@ -210,17 +214,16 @@ class FerroDropServer(
         listener?.onActiveConnectionsChanged(0)
     }
 
-    fun primaryLanUrl(): String {
+    fun primaryLanUrl(preferHotspot: Boolean = false): String {
         val port = boundPort
         if (port <= 0) return ""
-        val first = detectLanIpv4Addresses().firstOrNull()?.ipAddress ?: "127.0.0.1"
-        return "http://$first:$port"
+        return selectPrimaryUrl(detectLanIpv4Addresses(preferHotspot), port, preferHotspot)
     }
 
-    fun allLanUrls(): List<String> {
+    fun allLanUrls(preferHotspot: Boolean = false): List<String> {
         val port = boundPort
         if (port <= 0) return emptyList()
-        val detected = detectLanIpv4Addresses().map { "http://${it.ipAddress}:$port" }.distinct()
+        val detected = detectLanIpv4Addresses(preferHotspot).map { "http://${it.ipAddress}:$port" }.distinct()
         return detected.ifEmpty { listOf("http://127.0.0.1:$port") }
     }
 
@@ -1553,9 +1556,13 @@ fun buildManifestJson(
 
 /**
  * Detects active IPv4 LAN / Hotspot addresses, prioritizing Wi-Fi and Hotspot interfaces
- * (`wlan`, `ap`, `swlan`, `rndis`, any non-loopback site-local IPv4).
+ * (`wlan`, `ap`, `swlan`, `softap`, `p2p`, `rndis`, any non-loopback site-local IPv4).
+ *
+ * When [preferHotspot] is `true`, hotspot/AP interfaces (`ap`, `swlan`, `softap`, `p2p`,
+ * `wlan1`, `wlan2`) and hotspot gateway IPs ending with `.1` (`192.168.*.1` / site-local `.1`)
+ * are promoted to priority `-1`.
  */
-fun detectLanIpv4Addresses(): List<LanInterfaceAddress> {
+fun detectLanIpv4Addresses(preferHotspot: Boolean = false): List<LanInterfaceAddress> {
     val results = mutableListOf<LanInterfaceAddress>()
     val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
         .getOrDefault(emptyList())
@@ -1578,21 +1585,18 @@ fun detectLanIpv4Addresses(): List<LanInterfaceAddress> {
             continue
         }
 
-        val priority = when {
-            nameLower.startsWith("wlan") -> 0
-            nameLower.startsWith("ap") || nameLower.startsWith("swlan") || nameLower.startsWith("softap") -> 1
-            nameLower.startsWith("rndis") || nameLower.startsWith("usb") -> 2
-            nameLower.startsWith("eth") || nameLower.startsWith("en") -> 3
-            else -> 4
-        }
-
         val addrs = runCatching { iface.inetAddresses.toList() }.getOrDefault(emptyList())
         for (addr in addrs) {
             if (addr !is Inet4Address) continue
             if (addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) continue
             val host = addr.hostAddress ?: continue
             val siteLocal = addr.isSiteLocalAddress
-            val effectivePriority = if (siteLocal) priority else priority + 10
+            val effectivePriority = computeLanPriority(
+                interfaceName = iface.name.orEmpty(),
+                ipAddress = host,
+                isSiteLocal = siteLocal,
+                preferHotspot = preferHotspot
+            )
             results.add(
                 LanInterfaceAddress(
                     interfaceName = iface.name.orEmpty(),
@@ -1604,10 +1608,80 @@ fun detectLanIpv4Addresses(): List<LanInterfaceAddress> {
         }
     }
 
-    return results
-        .distinctBy { it.ipAddress }
-        .sortedWith(compareBy<LanInterfaceAddress> { it.priority }.thenBy { it.interfaceName })
+    return prioritizeLanAddresses(results, preferHotspot)
 }
+
+/**
+ * Selects the primary `http://<ip>:<port>` URL from [urls], honoring [preferHotspot] priority.
+ * Pure JVM-testable helper.
+ */
+fun selectPrimaryUrl(
+    urls: List<LanInterfaceAddress>,
+    port: Int,
+    preferHotspot: Boolean = false
+): String {
+    if (port <= 0) return ""
+    val first = prioritizeLanAddresses(urls, preferHotspot).firstOrNull()?.ipAddress ?: "127.0.0.1"
+    return "http://$first:$port"
+}
+
+private fun prioritizeLanAddresses(
+    addresses: List<LanInterfaceAddress>,
+    preferHotspot: Boolean
+): List<LanInterfaceAddress> {
+    if (addresses.isEmpty()) return emptyList()
+    return addresses
+        .map { item ->
+            val recomputed = computeLanPriority(
+                interfaceName = item.interfaceName,
+                ipAddress = item.ipAddress,
+                isSiteLocal = item.isSiteLocal,
+                preferHotspot = preferHotspot
+            )
+            if (recomputed == item.priority) item else item.copy(priority = recomputed)
+        }
+        .distinctBy { it.ipAddress }
+        .sortedWith(
+            compareBy<LanInterfaceAddress> { it.priority }
+                .thenByDescending { preferHotspot && isHotspotGatewayIpv4(it.ipAddress, it.isSiteLocal) }
+                .thenBy { it.interfaceName }
+        )
+}
+
+private fun computeLanPriority(
+    interfaceName: String,
+    ipAddress: String,
+    isSiteLocal: Boolean,
+    preferHotspot: Boolean,
+    fallbackOtherPriority: Int = 4
+): Int {
+    val nameLower = interfaceName.lowercase(Locale.US)
+    val isHotspotIface = isHotspotInterfaceName(nameLower)
+    val isGatewayIp = isHotspotGatewayIpv4(ipAddress, isSiteLocal)
+    val basePriority = when {
+        preferHotspot && (isHotspotIface || isGatewayIp) -> -1
+        nameLower.startsWith("wlan") -> 0
+        nameLower.startsWith("ap") ||
+            nameLower.startsWith("swlan") ||
+            nameLower.startsWith("softap") ||
+            nameLower.startsWith("p2p") -> 1
+        nameLower.startsWith("rndis") || nameLower.startsWith("usb") -> 2
+        nameLower.startsWith("eth") || nameLower.startsWith("en") -> 3
+        else -> fallbackOtherPriority.coerceAtLeast(4)
+    }
+    return if (isSiteLocal) basePriority else basePriority + 10
+}
+
+private fun isHotspotInterfaceName(nameLower: String): Boolean =
+    nameLower.startsWith("ap") ||
+        nameLower.startsWith("swlan") ||
+        nameLower.startsWith("softap") ||
+        nameLower.startsWith("p2p") ||
+        nameLower.startsWith("wlan1") ||
+        nameLower.startsWith("wlan2")
+
+private fun isHotspotGatewayIpv4(ipAddress: String, isSiteLocal: Boolean): Boolean =
+    ipAddress.endsWith(".1") && (ipAddress.startsWith("192.168.") || isSiteLocal)
 
 fun inferMimeType(fileName: String): String {
     val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)

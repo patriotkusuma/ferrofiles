@@ -2,6 +2,8 @@ package com.ferrofiles.app.ui.share
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -11,6 +13,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,19 +35,31 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LaptopMac
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -91,9 +107,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.ferrofiles.app.core.FerroCoreBridge
+import com.ferrofiles.app.core.FerroCoreBridge.toFerroEntry
+import com.ferrofiles.app.remote.RemoteConfigStore
+import com.ferrofiles.app.remote.RemoteProtocol
+import com.ferrofiles.app.remote.RemoteServerConfig
 import com.ferrofiles.app.service.FerroDropService
 import com.ferrofiles.app.service.FerroDropState
+import com.ferrofiles.app.share.CloudDropSummary
+import com.ferrofiles.app.share.FerroDropCloudDrop
 import com.ferrofiles.app.share.FerroDropPeer
+import com.ferrofiles.app.share.FerroDropTunnelManager
+import com.ferrofiles.app.share.OfflineHotspotManager
 import com.ferrofiles.app.share.ReceivedDropFile
 import com.ferrofiles.app.share.SharedDropItem
 import com.ferrofiles.app.ui.components.FerroGlassCard
@@ -108,11 +133,12 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.common.BitMatrix
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FerroDropScreen(
     onBack: () -> Unit,
@@ -132,8 +158,40 @@ fun FerroDropScreen(
         }
     }
 
+    var selectedMode by remember {
+        mutableIntStateOf(
+            when {
+                state.tunnelState == "ACTIVE" || state.tunnelState == "CONNECTING" -> 2
+                state.isHotspotRunning -> 1
+                else -> 0
+            }
+        )
+    }
     var selectedTab by remember { mutableIntStateOf(0) }
     var selectedUrl by remember(state.url) { mutableStateOf(state.url) }
+
+    val hotspotPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = OfflineHotspotManager.hasHotspotPermission(context) ||
+            (grants.isNotEmpty() && grants.values.all { it })
+        if (granted) {
+            FerroDropService.startOfflineHotspot(context)
+        } else {
+            Toast.makeText(
+                context,
+                "Izin diperlukan untuk menyalakan Hotspot Luring, atau gunakan Hotspot Portabel.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val savedSftpServers = remember(selectedMode) {
+        RemoteConfigStore.loadAll(context).filter { it.protocol == RemoteProtocol.SFTP }
+    }
+    val cloudDropServers = remember(selectedMode) {
+        FerroDropCloudDrop.loadSupportedServers(context)
+    }
 
     LaunchedEffect(Unit) {
         FerroDropService.refreshReceivedFiles(context)
@@ -197,7 +255,7 @@ fun FerroDropScreen(
                                 modifier = Modifier.padding(top = 3.dp)
                             ) {
                                 Text(
-                                    text = "Android • iOS • Windows • Mac • Offline LAN",
+                                    text = "LAN • Luring Hotspot • Internet Tunnel",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -218,26 +276,131 @@ fun FerroDropScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
-                    ServerControlAndQrCard(
-                        state = state,
-                        activeUrl = activeUrl,
-                        allUrls = allUrls,
-                        qrPayload = qrPayload,
-                        onSelectUrl = { selectedUrl = it },
-                        onToggleServer = {
-                            if (state.isRunning) {
-                                FerroDropService.stop(context)
-                            } else {
-                                FerroDropService.start(context)
-                            }
-                        },
-                        onCopyUrl = { urlToCopy ->
-                            clipboard.setText(AnnotatedString(urlToCopy))
-                            Toast.makeText(context, "URL disalin: $urlToCopy", Toast.LENGTH_SHORT).show()
-                        },
-                        onTogglePin = { enabled -> FerroDropService.togglePin(enabled) },
-                        onRegeneratePin = { FerroDropService.regeneratePin() }
+                    TransferModeSelectorStrip(
+                        selectedMode = selectedMode,
+                        isLanActive = state.isRunning,
+                        isHotspotActive = state.isHotspotRunning,
+                        isTunnelActive = state.tunnelState == "ACTIVE" || state.tunnelState == "CONNECTING",
+                        onSelectMode = { selectedMode = it }
                     )
+                }
+
+                when (selectedMode) {
+                    0 -> {
+                        item {
+                            ServerControlAndQrCard(
+                                state = state,
+                                activeUrl = activeUrl,
+                                allUrls = allUrls,
+                                qrPayload = qrPayload,
+                                onSelectUrl = { selectedUrl = it },
+                                onToggleServer = {
+                                    if (state.isRunning) {
+                                        FerroDropService.stop(context)
+                                    } else {
+                                        FerroDropService.start(context)
+                                    }
+                                },
+                                onCopyUrl = { urlToCopy ->
+                                    clipboard.setText(AnnotatedString(urlToCopy))
+                                    Toast.makeText(context, "URL disalin: $urlToCopy", Toast.LENGTH_SHORT).show()
+                                },
+                                onTogglePin = { enabled -> FerroDropService.togglePin(enabled) },
+                                onRegeneratePin = { FerroDropService.regeneratePin() }
+                            )
+                        }
+                    }
+
+                    1 -> {
+                        item {
+                            OfflineHotspotModeSection(
+                                state = state,
+                                activeUrl = activeUrl,
+                                allUrls = allUrls,
+                                onSelectUrl = { selectedUrl = it },
+                                onRequestStartHotspot = {
+                                    if (OfflineHotspotManager.hasHotspotPermission(context)) {
+                                        FerroDropService.startOfflineHotspot(context)
+                                    } else {
+                                        hotspotPermissionLauncher.launch(
+                                            OfflineHotspotManager.requiredHotspotPermissions()
+                                        )
+                                    }
+                                },
+                                onStopHotspot = { FerroDropService.stopOfflineHotspot() },
+                                onCopyText = { label, text ->
+                                    clipboard.setText(AnnotatedString(text))
+                                    Toast.makeText(context, "$label disalin", Toast.LENGTH_SHORT).show()
+                                },
+                                onOpenHotspotSettings = {
+                                    runCatching {
+                                        context.startActivity(
+                                            OfflineHotspotManager.openTetherOrWirelessSettingsIntent(context)
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "Tidak dapat membuka Pengaturan Hotspot",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                onOpenLocationSettings = {
+                                    runCatching {
+                                        context.startActivity(
+                                            OfflineHotspotManager.openLocationSettingsIntent()
+                                        )
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "Tidak dapat membuka Pengaturan Lokasi",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
+                                onSystemShare = {
+                                    val entries = state.sharedFiles.mapNotNull { item ->
+                                        val file = File(item.path)
+                                        if (file.exists() && file.isFile) file.toFerroEntry() else null
+                                    }
+                                    if (entries.isEmpty()) {
+                                        Toast.makeText(
+                                            context,
+                                            "Tambahkan file ke antrean terlebih dahulu",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        FerroCoreBridge.shareFiles(context, entries)
+                                    }
+                                },
+                                onTogglePin = { enabled -> FerroDropService.togglePin(enabled) },
+                                onRegeneratePin = { FerroDropService.regeneratePin() }
+                            )
+                        }
+                    }
+
+                    else -> {
+                        item {
+                            InternetModeSection(
+                                state = state,
+                                savedSftpServers = savedSftpServers,
+                                cloudDropServers = cloudDropServers,
+                                onStartPinggy = { token ->
+                                    FerroDropService.startPinggyTunnel(context, token)
+                                },
+                                onStartCustomSsh = { cfg, remotePort ->
+                                    FerroDropService.startCustomSshTunnel(context, cfg, remotePort)
+                                },
+                                onStopTunnel = { FerroDropService.stopTunnel() },
+                                onRegeneratePin = { FerroDropService.regeneratePin() },
+                                onUploadCloud = { cfg -> FerroDropService.uploadQueueToCloud(cfg) },
+                                onCopyText = { label, text ->
+                                    clipboard.setText(AnnotatedString(text))
+                                    Toast.makeText(context, "$label disalin", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    }
                 }
 
                 if (!state.lastError.isNullOrBlank()) {
@@ -257,20 +420,22 @@ fun FerroDropScreen(
                     TransferCountersRow(state = state)
                 }
 
-                item {
-                    NearbyPeersRadarCard(
-                        state = state,
-                        onToggleScan = {
-                            if (state.isDiscoveringPeers) {
-                                FerroDropService.stopPeerDiscovery()
-                            } else {
-                                FerroDropService.startPeerDiscovery(context)
+                if (selectedMode == 0) {
+                    item {
+                        NearbyPeersRadarCard(
+                            state = state,
+                            onToggleScan = {
+                                if (state.isDiscoveringPeers) {
+                                    FerroDropService.stopPeerDiscovery()
+                                } else {
+                                    FerroDropService.startPeerDiscovery(context)
+                                }
+                            },
+                            onSendToPeer = { peer ->
+                                FerroDropService.sendQueueToPeer(peer)
                             }
-                        },
-                        onSendToPeer = { peer ->
-                            FerroDropService.sendQueueToPeer(peer)
-                        }
-                    )
+                        )
+                    }
                 }
 
                 item {
@@ -719,6 +884,7 @@ private fun ServerControlAndQrCard(
     onRegeneratePin: () -> Unit
 ) {
     val tokens = LocalFerroTheme.current
+    val tunnelBusy = state.tunnelState == "ACTIVE" || state.tunnelState == "CONNECTING"
 
     FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
         Column(
@@ -790,7 +956,7 @@ private fun ServerControlAndQrCard(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (state.isRunning) RoseAccent else MaterialTheme.colorScheme.primary,
-                        contentColor = Color.White
+                        contentColor = if (state.isRunning) Color.White else MaterialTheme.colorScheme.onPrimary
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
                 ) {
@@ -923,91 +1089,1322 @@ private fun ServerControlAndQrCard(
                 }
             }
 
-            // 4-Digit PIN Security Pill
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = tokens.pillFieldSurface,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = if (state.pinEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else tokens.cardBorder
-                )
+            PinSecurityPill(
+                pinEnabled = state.pinEnabled,
+                pinCode = state.pinCode,
+                lockedByTunnel = tunnelBusy,
+                onTogglePin = onTogglePin,
+                onRegeneratePin = onRegeneratePin
+            )
+        }
+    }
+}
+
+@Composable
+private fun TransferModeSelectorStrip(
+    selectedMode: Int,
+    isLanActive: Boolean,
+    isHotspotActive: Boolean,
+    isTunnelActive: Boolean,
+    onSelectMode: (Int) -> Unit
+) {
+    FerroGlassCard(shape = RoundedCornerShape(18.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ModeSelectorPill(
+                label = "LAN / Wi-Fi",
+                icon = Icons.Default.Wifi,
+                selected = selectedMode == 0,
+                hasActiveTransport = isLanActive && !isHotspotActive && !isTunnelActive,
+                onClick = { onSelectMode(0) }
+            )
+            ModeSelectorPill(
+                label = "Luring (Hotspot AP)",
+                icon = Icons.Default.WifiTethering,
+                selected = selectedMode == 1,
+                hasActiveTransport = isHotspotActive,
+                onClick = { onSelectMode(1) }
+            )
+            ModeSelectorPill(
+                label = "Internet (Beda Jaringan)",
+                icon = Icons.Default.Public,
+                selected = selectedMode == 2,
+                hasActiveTransport = isTunnelActive,
+                onClick = { onSelectMode(2) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ModeSelectorPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    hasActiveTransport: Boolean,
+    onClick: () -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    val shape = RoundedCornerShape(13.dp)
+    val bgColor = if (selected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
+    } else {
+        tokens.pillFieldSurface
+    }
+    val borderColor = if (selected) tokens.cardBorderSelected else tokens.cardBorder
+    val fgColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Row(
+        modifier = Modifier
+            .clip(shape)
+            .background(bgColor)
+            .border(1.dp, borderColor, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = fgColor,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = fgColor,
+            maxLines = 1
+        )
+        if (hasActiveTransport) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(EmeraldAccent)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PinSecurityPill(
+    pinEnabled: Boolean,
+    pinCode: String,
+    lockedByTunnel: Boolean,
+    onTogglePin: (Boolean) -> Unit,
+    onRegeneratePin: () -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = tokens.pillFieldSurface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (pinEnabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else tokens.cardBorder
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (pinEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+                        contentDescription = null,
+                        tint = if (pinEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Kunci PIN 4-Digit",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = when {
+                                lockedByTunnel -> "Terkunci wajib aktif saat Internet Tunnel menyala"
+                                pinEnabled -> "Wajib PIN untuk akses & transfer"
+                                else -> "Akses langsung tanpa PIN"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Switch(
+                    checked = pinEnabled,
+                    enabled = !lockedByTunnel,
+                    onCheckedChange = onTogglePin
+                )
+            }
+
+            if (pinEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = "PIN: $pinCode",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 3.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onRegeneratePin,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Acak PIN Baru",
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("Acak PIN", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OfflineHotspotModeSection(
+    state: FerroDropState,
+    activeUrl: String,
+    allUrls: List<String>,
+    onSelectUrl: (String) -> Unit,
+    onRequestStartHotspot: () -> Unit,
+    onStopHotspot: () -> Unit,
+    onCopyText: (String, String) -> Unit,
+    onOpenHotspotSettings: () -> Unit,
+    onOpenLocationSettings: () -> Unit,
+    onSystemShare: () -> Unit,
+    onTogglePin: (Boolean) -> Unit,
+    onRegeneratePin: () -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    val tunnelBusy = state.tunnelState == "ACTIVE" || state.tunnelState == "CONNECTING"
+    val dropQrPayload = remember(activeUrl, state.pinEnabled, state.pinCode) {
+        if (activeUrl.isBlank()) {
+            ""
+        } else if (state.pinEnabled && state.pinCode.isNotBlank()) {
+            "$activeUrl/?pin=${state.pinCode}"
+        } else {
+            activeUrl
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (state.isHotspotRunning) EmeraldAccent.copy(alpha = 0.16f)
+                                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WifiTethering,
+                                contentDescription = null,
+                                tint = if (state.isHotspotRunning) EmeraldAccent else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "Mode Luring (Tanpa Router & Kuota)",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (state.isHotspotRunning) {
+                                    "Hotspot Luring aktif • Port ${state.port}"
+                                } else {
+                                    "Buat Wi-Fi lokal langsung dari HP untuk kirim file offline"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        if (state.isHotspotRunning) onStopHotspot() else onRequestStartHotspot()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.isHotspotRunning) RoseAccent else MaterialTheme.colorScheme.primary,
+                        contentColor = if (state.isHotspotRunning) Color.White else MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = if (state.isHotspotRunning) Icons.Default.Stop else Icons.Default.WifiTethering,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (state.isHotspotRunning) "Matikan Hotspot" else "Nyalakan Hotspot Offline",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                if (!state.hotspotError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = RoseAccent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = state.hotspotError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RoseAccent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                }
+
+                PinSecurityPill(
+                    pinEnabled = state.pinEnabled,
+                    pinCode = state.pinCode,
+                    lockedByTunnel = tunnelBusy,
+                    onTogglePin = onTogglePin,
+                    onRegeneratePin = onRegeneratePin
+                )
+            }
+        }
+
+        if (state.isHotspotRunning) {
+            // Card 1: Scan Wi-Fi Luring (WIFI:T:WPA;...)
+            FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Text(
+                        text = "1. Scan Wi-Fi Luring",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (state.hotspotWifiQr.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, tokens.cardBorder)
+                            ) {
+                                QrCodeCanvas(
+                                    payload = state.hotspotWifiQr,
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .size(136.dp)
+                                )
+                            }
+                        }
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = tokens.pillFieldSurface,
+                                border = BorderStroke(1.dp, tokens.cardBorder)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "SSID Wi-Fi",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = state.hotspotSsid.ifBlank { "-" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = "Password WPA2",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = state.hotspotPassword.ifBlank { "(Tanpa Password)" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+
+                            if (state.hotspotPassword.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = { onCopyText("Password Wi-Fi", state.hotspotPassword) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, tokens.cardBorder),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Salin Password", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Scan pakai kamera iPhone / HP lain / pilih Wi-Fi di Laptop",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Card 2: Scan Buka FerroDrop (http://192.168.x.1:8765)
+            FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "2. Scan Buka FerroDrop",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    if (activeUrl.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = tokens.pillFieldSurface,
+                            border = BorderStroke(1.dp, tokens.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = activeUrl,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { onCopyText("URL FerroDrop", activeUrl) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    border = BorderStroke(1.dp, tokens.cardBorder),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Salin", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    if (allUrls.size > 1) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = if (state.pinEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
-                                contentDescription = null,
-                                tint = if (state.pinEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Column {
+                            allUrls.forEach { candidate ->
+                                FilterChip(
+                                    selected = candidate == activeUrl,
+                                    onClick = { onSelectUrl(candidate) },
+                                    label = {
+                                        Text(
+                                            text = candidate.removePrefix("http://"),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                                        selectedLabelColor = MaterialTheme.colorScheme.primary
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    if (dropQrPayload.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, tokens.cardBorder)
+                            ) {
+                                QrCodeCanvas(
+                                    payload = dropQrPayload,
+                                    modifier = Modifier
+                                        .padding(10.dp)
+                                        .size(136.dp)
+                                )
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
                                 Text(
-                                    text = "Kunci PIN 4-Digit",
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    text = "Buka Halaman Kirim/Terima",
+                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = if (state.pinEnabled) "Wajib PIN untuk akses & transfer" else "Akses LAN langsung tanpa PIN",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = if (state.pinEnabled) {
+                                        "Setelah tersambung ke Wi-Fi Hotspot di atas, scan QR ini (PIN otomatis terisi)."
+                                    } else {
+                                        "Setelah tersambung ke Wi-Fi Hotspot di atas, scan QR ini di Safari / browser."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                        Switch(
-                            checked = state.pinEnabled,
-                            onCheckedChange = onTogglePin
+                    }
+                }
+            }
+        }
+
+        // Quick Fallback & OS Helper Card
+        FerroGlassCard(shape = RoundedCornerShape(18.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Akses Cepat & Alternatif Luring",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenHotspotSettings,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder)
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Pengaturan Hotspot", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onOpenLocationSettings,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder)
+                    ) {
+                        Icon(Icons.Default.LocationOn, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Aktifkan Lokasi", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onSystemShare,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Share Sistem / Bluetooth", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun InternetModeSection(
+    state: FerroDropState,
+    savedSftpServers: List<RemoteServerConfig>,
+    cloudDropServers: List<RemoteServerConfig>,
+    onStartPinggy: (String?) -> Unit,
+    onStartCustomSsh: (RemoteServerConfig, Int) -> Unit,
+    onStopTunnel: () -> Unit,
+    onRegeneratePin: () -> Unit,
+    onUploadCloud: (RemoteServerConfig) -> Unit,
+    onCopyText: (String, String) -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    var showTokenInput by remember { mutableStateOf(false) }
+    var pinggyToken by remember { mutableStateOf("") }
+    var customRemotePortText by remember {
+        mutableStateOf(FerroDropTunnelManager.DEFAULT_CUSTOM_REMOTE_PORT.toString())
+    }
+
+    val isConnecting = state.tunnelState == "CONNECTING"
+    val isTunnelActive = state.tunnelState == "ACTIVE" && state.tunnelUrl.isNotBlank()
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Mandatory 4-Digit Security Pill
+        FerroGlassCard(shape = RoundedCornerShape(18.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "PIN 4-Digit Terkunci Aktif saat Tunnel Internet menyala",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+                    ) {
+                        Text(
+                            text = "PIN: ${state.pinCode}",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 3.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                         )
                     }
+                    OutlinedButton(
+                        onClick = onRegeneratePin,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Acak PIN Baru",
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text("Acak PIN", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
 
-                    if (state.pinEnabled) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+        // Card A — Tunnel HTTPS Instan (Pinggy)
+        FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (isTunnelActive) EmeraldAccent.copy(alpha = 0.16f)
+                                else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Public,
+                            contentDescription = null,
+                            tint = if (isTunnelActive) EmeraldAccent else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Tunnel HTTPS Instan (Pinggy)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Bagikan file lintas internet langsung dari HP tanpa port forwarding",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Collapsible optional Pinggy Pro token
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showTokenInput = !showTokenInput }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Key,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Token Pinggy Pro (Opsional)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showTokenInput) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (showTokenInput) {
+                    OutlinedTextField(
+                        value = pinggyToken,
+                        onValueChange = { pinggyToken = it },
+                        label = { Text("Token Pinggy Pro (kosongkan untuk mode gratis)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = tokens.cardBorder
+                        )
+                    )
+                }
+
+                if (isConnecting) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = tokens.cardBorder
+                        )
+                        Text(
+                            text = "Membuka koneksi SSH reverse tunnel...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        OutlinedButton(
+                            onClick = onStopTunnel,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.6f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
-                            ) {
-                                Text(
-                                    text = "PIN: ${state.pinCode}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 3.sp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                )
+                            Icon(Icons.Default.Stop, contentDescription = null, tint = RoseAccent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Batalkan", color = RoseAccent)
+                        }
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            if (isTunnelActive) {
+                                onStopTunnel()
+                            } else {
+                                onStartPinggy(pinggyToken.trim().takeIf { it.isNotEmpty() })
                             }
-                            OutlinedButton(
-                                onClick = onRegeneratePin,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, tokens.cardBorder),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isTunnelActive) RoseAccent else MaterialTheme.colorScheme.primary,
+                            contentColor = if (isTunnelActive) Color.White else MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = if (isTunnelActive) Icons.Default.Stop else Icons.Default.Link,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isTunnelActive) "Putuskan Tunnel" else "Buat Link Internet Publik",
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (!state.tunnelError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = RoseAccent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = state.tunnelError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RoseAccent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                }
+
+                if (isTunnelActive) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = tokens.pillFieldSurface,
+                        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.5f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Icon(
-                                    Icons.Default.Refresh,
-                                    contentDescription = "Acak PIN Baru",
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Text("Acak PIN", fontSize = 12.sp)
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = EmeraldAccent.copy(alpha = 0.16f)
+                                ) {
+                                    Text(
+                                        text = state.tunnelProviderLabel.ifBlank { "Tunnel Aktif" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = EmeraldAccent,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                                if (state.tunnelIsPublicFree) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                                    ) {
+                                        Text(
+                                            text = "Masa aktif gratis: 60 menit",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Text(
+                                text = state.tunnelUrl,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color.White,
+                                    border = BorderStroke(1.dp, tokens.cardBorder)
+                                ) {
+                                    // Security: Public tunnel QR intentionally omits ?pin=
+                                    QrCodeCanvas(
+                                        payload = state.tunnelUrl,
+                                        modifier = Modifier
+                                            .padding(8.dp)
+                                            .size(120.dp)
+                                    )
+                                }
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onCopyText("URL Publik", state.tunnelUrl) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(1.dp, tokens.cardBorder),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ContentCopy,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Salin URL", fontSize = 12.sp)
+                                    }
+                                    Button(
+                                        onClick = {
+                                            onCopyText(
+                                                "Link & PIN",
+                                                "${state.tunnelUrl}\nPIN: ${state.pinCode}"
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            Icons.Default.VpnKey,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Salin Link + PIN", fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Card B — Tunnel SSH VPS Sendiri
+        FerroGlassCard(shape = RoundedCornerShape(20.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Tunnel SSH VPS Sendiri",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Gunakan profil SFTP/SSH tersimpan untuk reverse port forwarding ke VPS Anda.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = customRemotePortText,
+                    onValueChange = { raw ->
+                        customRemotePortText = raw.filter { it.isDigit() }.take(5)
+                    },
+                    label = { Text("Remote Port VPS (default 8765)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = tokens.cardBorder
+                    )
+                )
+
+                val parsedRemotePort = customRemotePortText.toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: FerroDropTunnelManager.DEFAULT_CUSTOM_REMOTE_PORT
+
+                if (savedSftpServers.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.pillFieldSurface,
+                        border = BorderStroke(1.dp, tokens.cardBorder)
+                    ) {
+                        Text(
+                            text = "Belum ada server SFTP/SSH tersimpan. Tambahkan profil SFTP di tab Storage -> Remote Server.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                } else {
+                    savedSftpServers.forEach { server ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = tokens.pillFieldSurface,
+                            border = BorderStroke(1.dp, tokens.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = server.name.ifBlank { server.hostOrEndpoint },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${server.username}@${server.hostOrEndpoint}:${server.port}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = { onStartCustomSsh(server, parsedRemotePort) },
+                                    enabled = !isConnecting,
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Text("Buka Tunnel", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card C — Kirim Asinkron ke Server Cloud/SFTP
+        FerroGlassCard(shape = RoundedCornerShape(20.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CloudUpload,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "Kirim Asinkron ke Server Cloud/SFTP",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Penerima sedang offline? Unggah antrean ke SFTP atau WebDAV.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (state.isCloudUploading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(50)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = tokens.cardBorder
+                        )
+                        if (state.cloudProgressText.isNotBlank()) {
+                            Text(
+                                text = state.cloudProgressText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (!state.cloudError.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = RoseAccent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.45f))
+                    ) {
+                        Text(
+                            text = state.cloudError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = RoseAccent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                }
+
+                val summary = state.cloudLastSummary
+                if (summary != null) {
+                    CloudDropSummaryCard(
+                        summary = summary,
+                        onCopyUrl = { url -> onCopyText("Link WebDAV", url) }
+                    )
+                }
+
+                if (cloudDropServers.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = tokens.pillFieldSurface,
+                        border = BorderStroke(1.dp, tokens.cardBorder)
+                    ) {
+                        Text(
+                            text = "Belum ada profil SFTP atau WebDAV tersimpan. Tambahkan di menu Storage -> Remote Server.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp)
+                        )
+                    }
+                } else {
+                    cloudDropServers.forEach { server ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = tokens.pillFieldSurface,
+                            border = BorderStroke(1.dp, tokens.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = server.name.ifBlank { server.hostOrEndpoint },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = server.protocol.name,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = server.hostOrEndpoint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = { onUploadCloud(server) },
+                                    enabled = state.sharedFiles.isNotEmpty() && !state.isCloudUploading,
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                                ) {
+                                    Text(
+                                        text = "Upload Antrean (${state.sharedFiles.size} file)",
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudDropSummaryCard(
+    summary: CloudDropSummary,
+    onCopyUrl: (String) -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = EmeraldAccent.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = EmeraldAccent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Terunggah ${summary.uploadedCount} file (${formatBytes(summary.totalBytes)}) ke ${summary.serverName}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = EmeraldAccent
+                )
+            }
+            Text(
+                text = "Folder: ${summary.remoteFolderPath}",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            val webDavUrl = summary.remoteFolderUrl
+            if (!webDavUrl.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = webDavUrl,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { onCopyUrl(webDavUrl) },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("Salin Link", fontSize = 11.sp)
                     }
                 }
             }
