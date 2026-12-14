@@ -18,7 +18,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 enum class CompressTargetFormat(
     val extension: String,
@@ -104,6 +107,8 @@ object MediaCompressEngine {
     const val MIN_QUALITY = 25
     const val MAX_QUALITY = 98
 
+    private val imageBoundsCache = ConcurrentHashMap<String, Pair<Int, Int>>()
+
     @Suppress("DEPRECATION")
     private val SAFE_EXIF_TAGS = arrayOf(
         ExifInterface.TAG_MAKE,
@@ -180,6 +185,96 @@ object MediaCompressEngine {
         return (((originalBytes - compressedBytes) * 100.0) / originalBytes.toDouble())
             .roundToInt()
             .coerceIn(0, 100)
+    }
+
+    /**
+     * Fast non-decoding estimator for compressed output size across one or multiple image entries.
+     * When [context] is non-null and files are readable, inspects image bounds cheaply with
+     * `inJustDecodeBounds = true` (cached per path/size/mtime); otherwise falls back to a
+     * deterministic resolution + format + quality heuristic (safe for JVM unit tests).
+     */
+    fun estimateCompressedBytes(
+        entries: List<FerroFileEntry>,
+        options: CompressOptions,
+        context: Context? = null
+    ): Long {
+        val candidates = entries.filter { isCompressibleImage(it) }
+        if (candidates.isEmpty()) return 0L
+
+        val clampedQ = options.quality.coerceIn(MIN_QUALITY, MAX_QUALITY)
+        val qNorm = (clampedQ - MIN_QUALITY).toDouble() / (MAX_QUALITY - MIN_QUALITY).toDouble()
+        val baseQualityCurve = 0.20 + 0.88 * qNorm.pow(1.45)
+        val formatCurve = when (options.targetFormat) {
+            CompressTargetFormat.JPEG -> baseQualityCurve
+            CompressTargetFormat.WEBP -> baseQualityCurve * 0.74
+        }
+
+        var totalEstimated = 0L
+        for (entry in candidates) {
+            val file = File(entry.path)
+            val origBytes = when {
+                entry.sizeBytes > 0L -> entry.sizeBytes
+                context != null && file.isFile -> file.length()
+                else -> 0L
+            }
+            if (origBytes <= 0L) continue
+
+            val ext = entry.extension.ifBlank { entry.name.substringAfterLast('.', "") }.lowercase()
+            val inputFormatFactor = when (ext) {
+                "bmp" -> 0.18
+                "png" -> 0.42
+                "heic", "heif" -> 1.08
+                else -> 1.0
+            }
+
+            val bounds = if (context != null) readCachedImageBounds(file, entry) else null
+            val scaleFactor = if (options.maxDimensionPx == null || options.maxDimensionPx <= 0) {
+                1.0
+            } else if (bounds != null && bounds.first > 0 && bounds.second > 0) {
+                val (srcW, srcH) = bounds
+                val (dstW, dstH) = computeScaledDimensions(srcW, srcH, options.maxDimensionPx)
+                val areaRatio = (dstW.toDouble() * dstH.toDouble()) / (srcW.toDouble() * srcH.toDouble())
+                areaRatio.pow(0.88).coerceIn(0.08, 1.0)
+            } else {
+                val assumedLongEdge = when {
+                    ext == "bmp" -> 2400.0
+                    ext == "png" -> (origBytes / 1024.0).coerceIn(1200.0, 4000.0)
+                    origBytes >= 3_000_000L -> 4000.0
+                    origBytes >= 1_000_000L -> 3000.0
+                    origBytes >= 350_000L -> 2200.0
+                    else -> 1600.0
+                }
+                val edgeRatio = (options.maxDimensionPx.toDouble() / assumedLongEdge).coerceIn(0.15, 1.0)
+                (edgeRatio * edgeRatio).pow(0.88).coerceIn(0.08, 1.0)
+            }
+
+            val metadataOverhead = if (options.stripMetadata && origBytes > 40_000L) {
+                minOf(24_000L, (origBytes * 0.02).roundToLong())
+            } else {
+                0L
+            }
+
+            val rawEstimate = (origBytes.toDouble() * inputFormatFactor * scaleFactor * formatCurve).roundToLong() - metadataOverhead
+            val minFloor = minOf(origBytes, 1024L).coerceAtLeast(1L)
+            val maxCeiling = (origBytes * 1.10).roundToLong().coerceAtLeast(minFloor)
+            totalEstimated += rawEstimate.coerceIn(minFloor, maxCeiling)
+        }
+        return totalEstimated
+    }
+
+    private fun readCachedImageBounds(file: File, entry: FerroFileEntry): Pair<Int, Int>? {
+        if (!file.isFile || !file.canRead()) return null
+        val cacheKey = "${entry.path}|${entry.sizeBytes}|${entry.mtimeEpochSec}"
+        imageBoundsCache[cacheKey]?.let { return it }
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (opts.outWidth > 0 && opts.outHeight > 0) {
+                (opts.outWidth to opts.outHeight).also { imageBoundsCache[cacheKey] = it }
+            } else {
+                null
+            }
+        }.getOrNull()
     }
 
     fun ensureUniqueFile(dir: File, desiredName: String): File {

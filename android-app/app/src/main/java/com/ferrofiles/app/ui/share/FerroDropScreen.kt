@@ -25,18 +25,27 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.LaptopMac
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,15 +53,20 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,6 +84,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,6 +93,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ferrofiles.app.service.FerroDropService
 import com.ferrofiles.app.service.FerroDropState
+import com.ferrofiles.app.share.FerroDropPeer
 import com.ferrofiles.app.share.ReceivedDropFile
 import com.ferrofiles.app.share.SharedDropItem
 import com.ferrofiles.app.ui.components.FerroGlassCard
@@ -102,18 +119,36 @@ fun FerroDropScreen(
     onPickMoreFiles: () -> Unit = {},
     onOpenReceivedFolder: (String) -> Unit = {}
 ) {
-    BackHandler { onBack() }
-
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val tokens = LocalFerroTheme.current
     val state by FerroDropService.state.collectAsStateWithLifecycle()
+
+    BackHandler {
+        if (state.pendingPinPeer != null) {
+            FerroDropService.dismissPinPrompt()
+        } else {
+            onBack()
+        }
+    }
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var selectedUrl by remember(state.url) { mutableStateOf(state.url) }
 
     LaunchedEffect(Unit) {
         FerroDropService.refreshReceivedFiles(context)
+    }
+
+    LaunchedEffect(state.peerSendStatus) {
+        val status = state.peerSendStatus ?: return@LaunchedEffect
+        Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
+        FerroDropService.clearPeerSendStatus()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            FerroDropService.stopPeerDiscovery()
+        }
     }
 
     val activeUrl = selectedUrl.ifBlank { state.url }
@@ -220,6 +255,22 @@ fun FerroDropScreen(
 
                 item {
                     TransferCountersRow(state = state)
+                }
+
+                item {
+                    NearbyPeersRadarCard(
+                        state = state,
+                        onToggleScan = {
+                            if (state.isDiscoveringPeers) {
+                                FerroDropService.stopPeerDiscovery()
+                            } else {
+                                FerroDropService.startPeerDiscovery(context)
+                            }
+                        },
+                        onSendToPeer = { peer ->
+                            FerroDropService.sendQueueToPeer(peer)
+                        }
+                    )
                 }
 
                 item {
@@ -382,6 +433,277 @@ fun FerroDropScreen(
             }
         }
     }
+
+    val pinPeer = state.pendingPinPeer
+    if (pinPeer != null) {
+        PeerPinPromptDialog(
+            peer = pinPeer,
+            onDismiss = { FerroDropService.dismissPinPrompt() },
+            onConfirm = { enteredPin ->
+                FerroDropService.sendQueueToPeer(pinPeer, enteredPin)
+            }
+        )
+    }
+}
+
+@Composable
+private fun NearbyPeersRadarCard(
+    state: FerroDropState,
+    onToggleScan: () -> Unit,
+    onSendToPeer: (FerroDropPeer) -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    FerroGlassCard(shape = RoundedCornerShape(20.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Perangkat Terdekat (FerroDrop Radar)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (state.isDiscoveringPeers) {
+                            "Memindai mDNS _ferrodrop._tcp di jaringan lokal..."
+                        } else {
+                            "Kirim langsung ke perangkat Android / iOS terdekat"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = onToggleScan,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.isDiscoveringPeers) RoseAccent.copy(alpha = 0.6f) else tokens.cardBorder
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (state.isDiscoveringPeers) Icons.Default.Stop else Icons.Default.Search,
+                        contentDescription = null,
+                        tint = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (state.isDiscoveringPeers) "Stop" else "Scan",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            if (state.isSendingToPeer) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = tokens.cardBorder
+                    )
+                    state.sendProgressText?.let { text ->
+                        Text(
+                            text = text,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (state.nearbyPeers.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = tokens.pillFieldSurface,
+                    border = BorderStroke(1.dp, tokens.cardBorder)
+                ) {
+                    Text(
+                        text = if (state.isDiscoveringPeers) {
+                            "Menunggu perangkat lain mengaktifkan FerroDrop di Wi-Fi / Hotspot yang sama..."
+                        } else {
+                            "Ketuk Scan untuk menemukan perangkat FerroDrop terdekat."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                    )
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.nearbyPeers.forEach { peer ->
+                        val peerIcon = when (peer.platform.lowercase(Locale.US)) {
+                            "ios" -> Icons.Default.PhoneIphone
+                            "mac" -> Icons.Default.LaptopMac
+                            else -> Icons.Default.PhoneAndroid
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = tokens.pillFieldSurface,
+                            border = BorderStroke(1.dp, tokens.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = peerIcon,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = peer.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = peer.platform.uppercase(Locale.US),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "${peer.host}:${peer.port}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Button(
+                                    onClick = { onSendToPeer(peer) },
+                                    enabled = state.sharedFiles.isNotEmpty() && !state.isSendingToPeer,
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = "Kirim Antrean (${state.sharedFiles.size})",
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PeerPinPromptDialog(
+    peer: FerroDropPeer,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    var pinInput by remember(peer.serviceName) { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = tokens.dialogSurface,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary
+            )
+        },
+        title = { Text("Masukkan PIN • ${peer.displayName}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Perangkat tujuan dilindungi kunci PIN 4 digit. Masukkan PIN yang tampil di layar ${peer.displayName}.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }.take(4)
+                        pinInput = digits
+                    },
+                    label = { Text("PIN 4-Digit") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = tokens.cardBorder
+                    )
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(pinInput) },
+                enabled = pinInput.length == 4
+            ) {
+                Text("Kirim")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
+        }
+    )
 }
 
 @Composable

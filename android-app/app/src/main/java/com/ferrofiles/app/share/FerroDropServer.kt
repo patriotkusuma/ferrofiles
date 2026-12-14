@@ -10,12 +10,14 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -54,6 +56,21 @@ data class LanInterfaceAddress(
     val priority: Int,
     val isSiteLocal: Boolean
 )
+
+data class FerroDropPeer(
+    val serviceName: String,
+    val displayName: String,
+    val host: String,
+    val port: Int,
+    val url: String,
+    val platform: String = "android"
+)
+
+sealed class SendResult {
+    data class Success(val sentCount: Int, val bytesSent: Long = 0L) : SendResult()
+    data class PinRequired(val message: String = "PIN diperlukan oleh perangkat tujuan") : SendResult()
+    data class Error(val message: String) : SendResult()
+}
 
 sealed class HttpRangeResult {
     data object None : HttpRangeResult()
@@ -234,8 +251,12 @@ class FerroDropServer(
             val output = BufferedOutputStream(socket.getOutputStream(), IO_BUFFER_SIZE)
 
             val request = parseHttpRequestHead(input) ?: return
-            routeRequest(request, input, output)
+            val unconsumedBodyRejected = routeRequest(request, input, output)
             output.flush()
+            if (unconsumedBodyRejected) {
+                runCatching { socket.shutdownOutput() }
+                drainUnconsumedPayloadQuietly(socket, input, request)
+            }
         } catch (_: IOException) {
             // Client disconnected or network drop during transfer
         } catch (e: Exception) {
@@ -247,16 +268,22 @@ class FerroDropServer(
         }
     }
 
+    /**
+     * Returns `true` when a request with a body was rejected early without reading its payload
+     * (so `handleClient` can gracefully `shutdownOutput` + drain instead of triggering TCP RST).
+     */
     private fun routeRequest(
         req: ParsedHttpRequest,
         input: BufferedByteStream,
         output: OutputStream
-    ) {
+    ): Boolean {
         val method = req.method.uppercase(Locale.US)
         val path = req.path
         val queryPin = req.queryParams["pin"]
         val headerPin = req.headers["x-ferro-pin"]
         val cookieHeader = req.headers["cookie"]
+        val hasIncomingBody = (req.headers["content-length"]?.trim()?.toLongOrNull() ?: 0L) > 0L ||
+            req.headers["transfer-encoding"].orEmpty().contains("chunked", ignoreCase = true)
         val authorized = isAuthorizedPin(
             pinEnabled = pinEnabled,
             expectedPin = pinCode,
@@ -267,18 +294,18 @@ class FerroDropServer(
 
         if (path == "/favicon.ico") {
             sendSimpleResponse(output, 204, "No Content", "text/plain", ByteArray(0))
-            return
+            return false
         }
 
         if (path == "/" || path == "/index.html") {
             if (method != "GET" && method != "HEAD") {
                 sendJsonError(output, 405, "Method Not Allowed", "Method not allowed")
-                return
+                return hasIncomingBody
             }
             if (!authorized) {
                 val html = renderPinGateHtml(deviceName).toByteArray(StandardCharsets.UTF_8)
                 sendHtmlResponse(output, html, setCookiePin = null, headOnly = method == "HEAD")
-                return
+                return false
             }
             val cookieToSet = if (pinEnabled && !queryPin.isNullOrBlank()) pinCode else null
             val html = renderDashboardHtml(
@@ -287,13 +314,13 @@ class FerroDropServer(
                 initialFiles = currentAccessibleItems()
             ).toByteArray(StandardCharsets.UTF_8)
             sendHtmlResponse(output, html, setCookiePin = cookieToSet, headOnly = method == "HEAD")
-            return
+            return false
         }
 
         // Enforce mandatory 401 gate on all API, download, and upload routes
         if (!authorized) {
-            sendUnauthorizedJson(output)
-            return
+            sendUnauthorizedJson(output, headOnly = method == "HEAD")
+            return hasIncomingBody
         }
 
         when {
@@ -306,6 +333,7 @@ class FerroDropServer(
                     }
                 }
                 sendSimpleResponse(output, 200, "OK", "application/json; charset=utf-8", body, headers)
+                return false
             }
 
             path == "/api/v1/manifest" && (method == "GET" || method == "HEAD") -> {
@@ -325,24 +353,48 @@ class FerroDropServer(
                     extraHeaders = listOf("Cache-Control: no-store"),
                     headOnly = method == "HEAD"
                 )
+                return false
             }
 
             path.startsWith("/download/") && (method == "GET" || method == "HEAD") -> {
                 val rawId = path.removePrefix("/download/").substringBefore('/')
                 val decodedId = percentDecodeUtf8(rawId)
                 handleDownload(decodedId, req, output, headOnly = method == "HEAD")
+                return false
             }
 
             path == "/download-all.zip" && method == "GET" -> {
                 handleDownloadAllZip(output)
+                return false
             }
 
             (path == "/api/upload" || path == "/upload") && method == "POST" -> {
                 handleUpload(req, input, output)
+                return false
             }
 
             else -> {
-                sendJsonError(output, 404, "Not Found", "Endpoint not found")
+                sendJsonError(output, 404, "Not Found", "Endpoint not found", headOnly = method == "HEAD")
+                return hasIncomingBody
+            }
+        }
+    }
+
+    private fun drainUnconsumedPayloadQuietly(
+        socket: Socket,
+        input: BufferedByteStream,
+        req: ParsedHttpRequest
+    ) {
+        runCatching {
+            socket.soTimeout = 150
+            val declaredLen = req.headers["content-length"]?.trim()?.toLongOrNull() ?: 262_144L
+            var remaining = declaredLen.coerceAtMost(262_144L)
+            val scratch = ByteArray(8192)
+            while (remaining > 0L) {
+                val toRead = minOf(scratch.size.toLong(), remaining).toInt()
+                val read = input.read(scratch, 0, toRead)
+                if (read <= 0) break
+                remaining -= read
             }
         }
     }
@@ -879,7 +931,7 @@ class FerroDropServer(
         )
     }
 
-    private fun sendUnauthorizedJson(output: OutputStream) {
+    private fun sendUnauthorizedJson(output: OutputStream, headOnly: Boolean = false) {
         val body = """{"ok":false,"pinRequired":true,"error":"Unauthorized: valid 4-digit PIN required"}"""
             .toByteArray(StandardCharsets.UTF_8)
         sendSimpleResponse(
@@ -888,14 +940,21 @@ class FerroDropServer(
             reason = "Unauthorized",
             contentType = "application/json; charset=utf-8",
             body = body,
-            extraHeaders = listOf("WWW-Authenticate: FerroPin realm=\"FerroDrop\"")
+            extraHeaders = listOf("WWW-Authenticate: FerroPin realm=\"FerroDrop\""),
+            headOnly = headOnly
         )
     }
 
-    private fun sendJsonError(output: OutputStream, status: Int, reason: String, message: String) {
+    private fun sendJsonError(
+        output: OutputStream,
+        status: Int,
+        reason: String,
+        message: String,
+        headOnly: Boolean = false
+    ) {
         val body = """{"ok":false,"error":"${escapeJson(message)}"}"""
             .toByteArray(StandardCharsets.UTF_8)
-        sendSimpleResponse(output, status, reason, "application/json; charset=utf-8", body)
+        sendSimpleResponse(output, status, reason, "application/json; charset=utf-8", body, headOnly = headOnly)
     }
 
     private fun sendSimpleResponse(
@@ -1186,6 +1245,128 @@ class FerroDropServer(
                 i++
             }
             return -1
+        }
+    }
+}
+
+/**
+ * Pure JVM/Kotlin streaming HTTP client for direct device-to-device transfers
+ * against another FerroDrop peer (`POST /api/upload`).
+ */
+object FerroDropClient {
+
+    private const val CONNECT_TIMEOUT_MS = 8_000
+    private const val READ_TIMEOUT_MS = 30_000
+
+    fun sendFilesToPeer(
+        peerUrl: String,
+        files: List<File>,
+        pin: String? = null,
+        onProgress: (done: Int, total: Int, currentName: String) -> Unit = { _, _, _ -> }
+    ): SendResult {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) {
+            return SendResult.Error("URL perangkat tujuan tidak valid")
+        }
+        val validFiles = files.filter { it.exists() && it.isFile && it.canRead() }
+        if (validFiles.isEmpty()) {
+            return SendResult.Error("Tidak ada file valid dalam antrean untuk dikirim")
+        }
+
+        // Pre-flight PIN check avoids streaming large payloads before learning 401 Unauthorized
+        preflightCheckPin(baseUrl, pin)?.let { return it }
+
+        val total = validFiles.size
+        val buffer = ByteArray(FerroDropServer.IO_BUFFER_SIZE)
+        var totalSent = 0L
+
+        validFiles.forEachIndexed { index, file ->
+            onProgress(index, total, file.name)
+            val endpoint = URL("$baseUrl/api/upload")
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (endpoint.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    useCaches = false
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    setFixedLengthStreamingMode(file.length())
+                    setRequestProperty("X-File-Name", percentEncodeSegment(file.name))
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("Connection", "close")
+                    if (!pin.isNullOrBlank()) {
+                        setRequestProperty("X-Ferro-Pin", pin.trim())
+                    }
+                }
+
+                try {
+                    conn.outputStream.use { out ->
+                        FileInputStream(file).use { fis ->
+                            while (true) {
+                                val read = fis.read(buffer)
+                                if (read == -1) break
+                                out.write(buffer, 0, read)
+                            }
+                            out.flush()
+                        }
+                    }
+                } catch (writeEx: IOException) {
+                    val statusAfterEarlyClose = runCatching { conn.responseCode }.getOrDefault(-1)
+                    if (statusAfterEarlyClose == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                        runCatching { conn.errorStream?.close() }
+                        return SendResult.PinRequired()
+                    }
+                    throw writeEx
+                }
+
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                    runCatching { conn.errorStream?.close() }
+                    return SendResult.PinRequired()
+                }
+                if (code !in 200..299) {
+                    val errText = runCatching {
+                        conn.errorStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
+                    }.getOrNull().orEmpty()
+                    val detail = errText.ifBlank { "HTTP $code" }
+                    return SendResult.Error("Gagal mengirim ${file.name}: $detail")
+                }
+                runCatching { conn.inputStream?.use { it.readBytes() } }
+                totalSent += file.length()
+                onProgress(index + 1, total, file.name)
+            } catch (e: IOException) {
+                return SendResult.Error("Koneksi ke perangkat gagal: ${e.message ?: "IO error"}")
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+
+        return SendResult.Success(sentCount = validFiles.size, bytesSent = totalSent)
+    }
+
+    private fun preflightCheckPin(baseUrl: String, pin: String?): SendResult? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL("$baseUrl/api/v1/manifest").openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                useCaches = false
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_UNAUTHORIZED) {
+                SendResult.PinRequired()
+            } else {
+                null
+            }
+        } catch (_: IOException) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
         }
     }
 }

@@ -23,7 +23,8 @@ class BatchToolsLogicTest {
         val ext = if (isDirectory) "" else name.substringAfterLast('.', "").lowercase()
         val cat = when (ext) {
             "jpg", "jpeg", "png", "webp", "heic", "heif", "bmp" -> FileCategory.IMAGE
-            "mp4", "mkv" -> FileCategory.VIDEO
+            "mp4", "mkv", "mov", "webm", "3gp", "m4v", "avi" -> FileCategory.VIDEO
+            "mp3", "wav", "flac", "ogg", "aac", "opus", "amr", "wma" -> FileCategory.AUDIO
             else -> FileCategory.DOCUMENT
         }
         return FerroFileEntry(
@@ -113,9 +114,11 @@ class BatchToolsLogicTest {
     fun availableTargetsFor_returnsExpectedTargetsAcrossAllCategories() {
         assertTrue(FileConvertEngine.availableTargetsFor(emptyList()).isEmpty())
         assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("Docs", isDirectory = true))).isEmpty())
-        assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("clip.mp4"))).isEmpty())
+        assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("installer.apk"))).isEmpty())
         assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("a.jpg"), entry("b.txt"))).isEmpty())
         assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("a.pdf"), entry("b.txt"))).isEmpty())
+        assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("a.mp4"), entry("b.mp3"))).isEmpty())
+        assertTrue(FileConvertEngine.availableTargetsFor(listOf(entry("a.mp4"), entry("b.jpg"))).isEmpty())
 
         val singleJpg = FileConvertEngine.availableTargetsFor(listOf(entry("photo.jpg")))
         assertEquals(
@@ -191,6 +194,31 @@ class BatchToolsLogicTest {
         assertEquals(
             listOf(ConvertTargetFormat.HTML_TO_TXT),
             FileConvertEngine.availableTargetsFor(listOf(entry("index.html")))
+        )
+
+        val expectedVideoTargets = listOf(
+            ConvertTargetFormat.VIDEO_TO_MP4_720P,
+            ConvertTargetFormat.VIDEO_TO_MP4_480P,
+            ConvertTargetFormat.VIDEO_TO_AUDIO_M4A
+        )
+        listOf("clip.mp4", "movie.mkv", "reel.mov", "vid.webm", "cam.3gp", "clip.m4v", "old.avi").forEach { name ->
+            assertEquals("Targets for $name", expectedVideoTargets, FileConvertEngine.availableTargetsFor(listOf(entry(name))))
+        }
+        assertEquals(
+            expectedVideoTargets,
+            FileConvertEngine.availableTargetsFor(listOf(entry("a.mp4"), entry("b.mov")))
+        )
+
+        listOf("song.mp3", "voice.wav", "hires.flac", "track.ogg", "tone.aac", "vn.opus", "call.amr", "old.wma").forEach { name ->
+            assertEquals(
+                "Targets for $name",
+                listOf(ConvertTargetFormat.AUDIO_TO_M4A),
+                FileConvertEngine.availableTargetsFor(listOf(entry(name)))
+            )
+        }
+        assertEquals(
+            listOf(ConvertTargetFormat.AUDIO_TO_M4A),
+            FileConvertEngine.availableTargetsFor(listOf(entry("a.mp3"), entry("b.flac")))
         )
     }
 
@@ -358,5 +386,106 @@ class BatchToolsLogicTest {
 
         assertEquals("invoice_q4", FileConvertEngine.sanitizeOutputStem("  invoice/q4:*?  "))
         assertEquals("fallback", FileConvertEngine.sanitizeOutputStem("...   ", fallback = "fallback"))
+    }
+
+    @Test
+    fun estimateCompressedBytes_scalesMonotonicallyWithQualityDimensionFormatAndMetadata() {
+        assertEquals(0L, MediaCompressEngine.estimateCompressedBytes(emptyList(), CompressOptions()))
+        assertEquals(
+            0L,
+            MediaCompressEngine.estimateCompressedBytes(listOf(entry("notes.txt", sizeBytes = 500_000L)), CompressOptions())
+        )
+        assertEquals(
+            0L,
+            MediaCompressEngine.estimateCompressedBytes(listOf(entry("empty.jpg", sizeBytes = 0L)), CompressOptions())
+        )
+
+        val photo4Mb = listOf(entry("camera_shot.jpg", sizeBytes = 4_000_000L))
+
+        val q90 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 90, maxDimensionPx = 2048)
+        )
+        val q50 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 50, maxDimensionPx = 2048)
+        )
+        assertTrue("Lower quality ($q50) should estimate smaller than higher quality ($q90)", q50 in 1L until q90)
+
+        val dimNull = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = null)
+        )
+        val dim2048 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = 2048)
+        )
+        val dim1080 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = 1080)
+        )
+        assertTrue("2048px ($dim2048) should estimate smaller than original ($dimNull)", dim2048 in 1L until dimNull)
+        assertTrue("1080px ($dim1080) should estimate smaller than 2048px ($dim2048)", dim1080 in 1L until dim2048)
+
+        val jpeg80 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = 2048)
+        )
+        val webp80 = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.WEBP, quality = 80, maxDimensionPx = 2048)
+        )
+        assertTrue("WebP ($webp80) should estimate smaller than JPEG ($jpeg80) at same settings", webp80 in 1L until jpeg80)
+
+        val withExif = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = 2048, stripMetadata = false)
+        )
+        val strippedExif = MediaCompressEngine.estimateCompressedBytes(
+            photo4Mb,
+            CompressOptions(targetFormat = CompressTargetFormat.JPEG, quality = 80, maxDimensionPx = 2048, stripMetadata = true)
+        )
+        assertTrue("Stripping metadata ($strippedExif) should not exceed keeping EXIF ($withExif)", strippedExif < withExif)
+
+        val twoPhotos = listOf(
+            entry("a.jpg", sizeBytes = 2_000_000L),
+            entry("b.png", sizeBytes = 3_000_000L)
+        )
+        val singleA = MediaCompressEngine.estimateCompressedBytes(listOf(twoPhotos[0]), CompressOptions())
+        val singleB = MediaCompressEngine.estimateCompressedBytes(listOf(twoPhotos[1]), CompressOptions())
+        assertEquals(singleA + singleB, MediaCompressEngine.estimateCompressedBytes(twoPhotos, CompressOptions()))
+    }
+
+    @Test
+    fun mediaTranscodeHelpers_identifyMediaFormatsAndBuildOutputNames() {
+        assertTrue(MediaTranscodeEngine.isTranscodableVideo("video.MOV"))
+        assertTrue(MediaTranscodeEngine.isTranscodableVideo("mkv"))
+        assertFalse(MediaTranscodeEngine.isTranscodableVideo("mp3"))
+
+        assertTrue(MediaTranscodeEngine.isTranscodableAudio("voice.OPUS"))
+        assertTrue(MediaTranscodeEngine.isTranscodableAudio("flac"))
+        assertFalse(MediaTranscodeEngine.isTranscodableAudio("mp4"))
+
+        assertEquals(
+            "holiday_720p.mp4",
+            MediaTranscodeEngine.buildDefaultOutputFileName("holiday", MediaTranscodeTarget.VIDEO_TO_MP4_720P)
+        )
+        assertEquals(
+            "holiday_480p.mp4",
+            MediaTranscodeEngine.buildDefaultOutputFileName("holiday", MediaTranscodeTarget.VIDEO_TO_MP4_480P)
+        )
+        assertEquals(
+            "holiday.m4a",
+            MediaTranscodeEngine.buildDefaultOutputFileName("holiday", MediaTranscodeTarget.VIDEO_TO_AUDIO_M4A)
+        )
+        assertEquals(
+            "podcast.m4a",
+            MediaTranscodeEngine.buildDefaultOutputFileName("podcast", MediaTranscodeTarget.AUDIO_TO_M4A)
+        )
+        assertEquals(
+            MediaTranscodeTarget.VIDEO_TO_MP4_720P,
+            MediaTranscodeTarget.fromConvertFormat(ConvertTargetFormat.VIDEO_TO_MP4_720P)
+        )
+        assertEquals(null, MediaTranscodeTarget.fromConvertFormat(ConvertTargetFormat.TEXT_TO_PDF))
     }
 }

@@ -6,6 +6,7 @@ import android.content.Context
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.util.Rational
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
@@ -53,9 +54,11 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Brightness6
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
@@ -64,6 +67,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.CircularProgressIndicator
@@ -122,7 +127,11 @@ import com.ferrofiles.app.bridge.WhatsAppShareHelper
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
 import com.ferrofiles.app.core.FileCategory
+import com.ferrofiles.app.tools.FileConvertEngine
+import com.ferrofiles.app.tools.MediaCompressEngine
 import com.ferrofiles.app.ui.components.formatBytes
+import com.ferrofiles.app.ui.tools.FileConvertDialog
+import com.ferrofiles.app.ui.tools.PhotoCompressDialog
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -146,11 +155,21 @@ object MediaPipController {
 fun MediaPlayerScreen(
     entries: List<FerroFileEntry>,
     initialIndex: Int = 0,
+    onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
     onBack: () -> Unit
 ) {
+    var compressTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+    var convertTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+
     BackHandler {
-        MediaPipController.isVideoPlaying = false
-        onBack()
+        when {
+            compressTargets.isNotEmpty() -> compressTargets = emptyList()
+            convertTargets.isNotEmpty() -> convertTargets = emptyList()
+            else -> {
+                MediaPipController.isVideoPlaying = false
+                onBack()
+            }
+        }
     }
 
     if (entries.isEmpty()) {
@@ -173,6 +192,7 @@ fun MediaPlayerScreen(
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showWaMenu by remember { mutableStateOf(false) }
+    var showToolsMenu by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
     var positionMs by remember { mutableLongStateOf(0L) }
@@ -584,6 +604,60 @@ fun MediaPlayerScreen(
                         }
                     }
                     Spacer(Modifier.width(6.dp))
+                    Box {
+                        IconButton(
+                            onClick = { showToolsMenu = true },
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.14f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Alat & FerroDrop",
+                                tint = Color.White,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showToolsMenu,
+                            onDismissRequest = { showToolsMenu = false },
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Wi-Fi Share (FerroDrop)") },
+                                leadingIcon = { Icon(Icons.Default.WifiTethering, contentDescription = null) },
+                                colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.onSurface),
+                                onClick = {
+                                    showToolsMenu = false
+                                    onOpenFerroDrop(listOf(currentEntry))
+                                }
+                            )
+                            if (MediaCompressEngine.isCompressibleImage(currentEntry)) {
+                                DropdownMenuItem(
+                                    text = { Text("Compress Foto") },
+                                    leadingIcon = { Icon(Icons.Default.Compress, contentDescription = null) },
+                                    colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.onSurface),
+                                    onClick = {
+                                        showToolsMenu = false
+                                        compressTargets = listOf(currentEntry)
+                                    }
+                                )
+                            }
+                            if (FileConvertEngine.availableTargetsFor(listOf(currentEntry)).isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Convert / Ekstrak Audio") },
+                                    leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
+                                    colors = MenuDefaults.itemColors(textColor = MaterialTheme.colorScheme.onSurface),
+                                    onClick = {
+                                        showToolsMenu = false
+                                        convertTargets = listOf(currentEntry)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(50),
                         color = Color.White.copy(alpha = 0.16f)
@@ -840,6 +914,27 @@ fun MediaPlayerScreen(
                     }
                 }
             }
+        }
+
+        if (compressTargets.isNotEmpty()) {
+            PhotoCompressDialog(
+                targets = compressTargets,
+                onDismiss = { compressTargets = emptyList() },
+                onCompleted = { compressTargets = emptyList() }
+            )
+        }
+
+        if (convertTargets.isNotEmpty()) {
+            val outDir = remember(convertTargets) {
+                File(convertTargets.firstOrNull()?.path.orEmpty()).parent
+                    ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+            }
+            FileConvertDialog(
+                targets = convertTargets,
+                currentDir = outDir,
+                onDismiss = { convertTargets = emptyList() },
+                onCompleted = { convertTargets = emptyList() }
+            )
         }
     }
 }

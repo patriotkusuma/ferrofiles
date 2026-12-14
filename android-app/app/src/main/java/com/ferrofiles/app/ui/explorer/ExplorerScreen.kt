@@ -92,6 +92,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -187,6 +188,9 @@ fun ExplorerScreen(
     onOpenRemote: () -> Unit = {},
     onOpenVault: () -> Unit = {},
     onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
+    isFerroDropPickMode: Boolean = false,
+    onFinishFerroDropPick: (List<FerroFileEntry>) -> Unit = {},
+    onCancelFerroDropPick: () -> Unit = {},
     navigateRequest: Pair<String, Int>? = null,
     openTrashRequest: Int = 0,
     onConsumeNavRequest: () -> Unit = {},
@@ -228,6 +232,7 @@ fun ExplorerScreen(
     var secondaryPath by rememberSaveable { mutableStateOf(downloadsPath) }
     var secondaryEntries by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
     val selectedPaths = remember { mutableStateListOf<String>() }
+    val quickPickCache = remember { mutableStateMapOf<String, FerroFileEntry>() }
     var clipboard by remember { mutableStateOf<ClipboardState?>(null) }
     var scanStats by remember { mutableStateOf<ScanSummaryStats?>(null) }
     var isScanning by remember { mutableStateOf(false) }
@@ -296,6 +301,18 @@ fun ExplorerScreen(
                     }
                 )
             }
+        }
+    }
+
+    BackHandler(enabled = !isOverlayActive && !hasOpenDialog && isFerroDropPickMode) {
+        selectedPaths.clear()
+        quickPickCache.clear()
+        onCancelFerroDropPick()
+    }
+
+    LaunchedEffect(isFerroDropPickMode) {
+        if (!isFerroDropPickMode) {
+            quickPickCache.clear()
         }
     }
 
@@ -970,8 +987,66 @@ fun ExplorerScreen(
             }
         }
 
+        if (isFerroDropPickMode) {
+            val pickedFiles = selectedPaths.mapNotNull { path ->
+                quickPickCache[path] ?: entries.firstOrNull { it.path == path }
+            }.filter { !it.isDirectory }
+            FerroGlassCard(
+                selected = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WifiTethering,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Mode Pilih FerroDrop • ${pickedFiles.size} file",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            selectedPaths.clear()
+                            quickPickCache.clear()
+                            onCancelFerroDropPick()
+                        }
+                    ) {
+                        Text("Batal")
+                    }
+                    Button(
+                        onClick = {
+                            selectedPaths.clear()
+                            quickPickCache.clear()
+                            onFinishFerroDropPick(pickedFiles)
+                        },
+                        enabled = pickedFiles.isNotEmpty(),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Text("Kirim (${pickedFiles.size})")
+                    }
+                }
+            }
+        }
+
         // Multi-select Action Bar
-        if (selectedPaths.isNotEmpty()) {
+        if (selectedPaths.isNotEmpty() && !isFerroDropPickMode) {
             val selectedEntries = entries.filter { it.path in selectedPaths }
             FerroGlassCard(
                 selected = true,
@@ -1116,7 +1191,22 @@ fun ExplorerScreen(
         }
 
         val onEntryClick: (FerroFileEntry) -> Unit = { entry ->
-            if (selectedPaths.isNotEmpty()) {
+            if (isFerroDropPickMode) {
+                if (entry.isDirectory) {
+                    tabs[activeTabIndex] = activeTab.copy(
+                        path = entry.path,
+                        title = entry.name.ifEmpty { "Folder" }
+                    )
+                } else {
+                    if (entry.path in selectedPaths) {
+                        selectedPaths.remove(entry.path)
+                        quickPickCache.remove(entry.path)
+                    } else {
+                        quickPickCache[entry.path] = entry
+                        selectedPaths.add(entry.path)
+                    }
+                }
+            } else if (selectedPaths.isNotEmpty()) {
                 if (entry.path in selectedPaths) selectedPaths.remove(entry.path) else selectedPaths.add(entry.path)
             } else if (entry.isDirectory) {
                 tabs[activeTabIndex] = activeTab.copy(
@@ -1137,7 +1227,15 @@ fun ExplorerScreen(
         }
 
         val onEntryLongClick: (FerroFileEntry) -> Unit = { entry ->
-            if (entry.path in selectedPaths) selectedPaths.remove(entry.path) else selectedPaths.add(entry.path)
+            if (!isFerroDropPickMode || !entry.isDirectory) {
+                if (entry.path in selectedPaths) {
+                    selectedPaths.remove(entry.path)
+                    quickPickCache.remove(entry.path)
+                } else {
+                    if (isFerroDropPickMode) quickPickCache[entry.path] = entry
+                    selectedPaths.add(entry.path)
+                }
+            }
         }
 
         if (isDualPane) {

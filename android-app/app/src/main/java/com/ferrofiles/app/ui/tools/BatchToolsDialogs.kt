@@ -35,6 +35,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -96,6 +97,24 @@ fun PhotoCompressDialog(
     var maxDimensionPx by remember { mutableStateOf(CompressPreset.WA_SOCIAL.defaultMaxDimensionPx) }
     var stripMetadata by remember { mutableStateOf(false) }
     var replaceOriginal by remember { mutableStateOf(false) }
+
+    val estimatedBytes = remember(imageTargets, preset, targetFormat, quality, maxDimensionPx, stripMetadata) {
+        MediaCompressEngine.estimateCompressedBytes(
+            entries = imageTargets,
+            options = CompressOptions(
+                preset = preset,
+                targetFormat = targetFormat,
+                quality = quality,
+                maxDimensionPx = maxDimensionPx,
+                stripMetadata = stripMetadata,
+                replaceOriginal = replaceOriginal
+            ),
+            context = context
+        )
+    }
+    val estimatedSavingsPct = remember(totalInputBytes, estimatedBytes) {
+        MediaCompressEngine.calculateSavingsPercent(totalInputBytes, estimatedBytes)
+    }
 
     var isRunning by remember { mutableStateOf(false) }
     var progressDone by remember { mutableIntStateOf(0) }
@@ -285,6 +304,42 @@ fun PhotoCompressDialog(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            if (totalInputBytes > 0L && estimatedBytes > 0L) {
+                                Spacer(Modifier.height(4.dp))
+                                val estimateLabel = if (estimatedSavingsPct > 0) {
+                                    "Est. ~${formatBytes(estimatedBytes)} (Hemat ~$estimatedSavingsPct%)"
+                                } else {
+                                    "Est. ~${formatBytes(estimatedBytes)}"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (estimatedSavingsPct > 0) {
+                                        EmeraldAccent.copy(alpha = 0.16f)
+                                    } else {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (estimatedSavingsPct > 0) {
+                                            EmeraldAccent.copy(alpha = 0.45f)
+                                        } else {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                        }
+                                    )
+                                ) {
+                                    Text(
+                                        text = estimateLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (estimatedSavingsPct > 0) {
+                                            EmeraldAccent
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        },
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -533,6 +588,8 @@ fun FileConvertDialog(
             ConvertTargetFormat.IMAGES_TO_PDF -> "${firstStem}_merged"
             ConvertTargetFormat.JSON_PRETTY -> "${firstStem}_pretty"
             ConvertTargetFormat.JSON_MINIFY -> "${firstStem}_minified"
+            ConvertTargetFormat.VIDEO_TO_MP4_720P -> "${firstStem}_720p"
+            ConvertTargetFormat.VIDEO_TO_MP4_480P -> "${firstStem}_480p"
             else -> firstStem
         }
     }
@@ -639,7 +696,7 @@ fun FileConvertDialog(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                             Text(
-                                text = "Pilih file dalam satu kelompok yang kompatibel: Gambar (JPG/PNG/WebP/HEIC/BMP), PDF, Teks/Kode (TXT/MD/JSON/CSV/TSV/XML/YAML), atau HTML.",
+                                text = "Pilih file dalam satu kelompok yang kompatibel: Gambar (JPG/PNG/WebP/HEIC/BMP), Video (MP4/MKV/MOV/WebM/AVI/3GP/M4V), Audio (MP3/WAV/FLAC/OGG/AAC/Opus/AMR/WMA), PDF, Teks/Kode (TXT/MD/JSON/CSV/TSV/XML/YAML), atau HTML.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
@@ -655,7 +712,13 @@ fun FileConvertDialog(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             val total = progressTotal.coerceAtLeast(1)
-                            val fraction = (progressDone.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            val subPct = Regex("""\((\d{1,3})%\)""").find(currentFileName)
+                                ?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 100)
+                            val fraction = if (subPct != null) {
+                                ((progressDone.toFloat() + (subPct / 100f)) / total.toFloat()).coerceIn(0f, 1f)
+                            } else {
+                                (progressDone.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,

@@ -2,6 +2,7 @@ package com.ferrofiles.app.ui.viewer
 
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.widget.Toast
@@ -46,6 +47,8 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -95,7 +98,9 @@ import androidx.compose.ui.unit.sp
 import com.ferrofiles.app.bridge.WhatsAppShareHelper
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
+import com.ferrofiles.app.tools.FileConvertEngine
 import com.ferrofiles.app.ui.theme.FerroBackground
+import com.ferrofiles.app.ui.tools.FileConvertDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -123,6 +128,7 @@ private const val PDF_MAX_PAGE_HEIGHT_PX = 2400
 @Composable
 fun DocumentPreviewScreen(
     entry: FerroFileEntry,
+    onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -133,12 +139,13 @@ fun DocumentPreviewScreen(
     var textContent by remember(entry.path) { mutableStateOf("Loading...") }
     var isLoaded by remember(entry.path) { mutableStateOf(false) }
     var textFontSizeSp by remember(entry.path) { mutableFloatStateOf(TEXT_DEFAULT_SP) }
+    var convertTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
 
     BackHandler {
-        if (isEditing) {
-            isEditing = false
-        } else {
-            onBack()
+        when {
+            convertTargets.isNotEmpty() -> convertTargets = emptyList()
+            isEditing -> isEditing = false
+            else -> onBack()
         }
     }
 
@@ -268,6 +275,22 @@ fun DocumentPreviewScreen(
                                 }
                             }
                         }
+                        if (!isEditing && FileConvertEngine.availableTargetsFor(listOf(entry)).isNotEmpty()) {
+                            IconButton(onClick = { convertTargets = listOf(entry) }) {
+                                Icon(
+                                    Icons.Default.SwapHoriz,
+                                    contentDescription = "Convert"
+                                )
+                            }
+                        }
+                        if (!isEditing) {
+                            IconButton(onClick = { onOpenFerroDrop(listOf(entry)) }) {
+                                Icon(
+                                    Icons.Default.WifiTethering,
+                                    contentDescription = "Wi-Fi Share"
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 FerroCoreBridge.shareFiles(context, listOf(entry))
@@ -394,6 +417,19 @@ fun DocumentPreviewScreen(
                 }
             }
         }
+    }
+
+    if (convertTargets.isNotEmpty()) {
+        val outDir = remember(convertTargets) {
+            File(entry.path).parent
+                ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+        }
+        FileConvertDialog(
+            targets = convertTargets,
+            currentDir = outDir,
+            onDismiss = { convertTargets = emptyList() },
+            onCompleted = { convertTargets = emptyList() }
+        )
     }
 }
 

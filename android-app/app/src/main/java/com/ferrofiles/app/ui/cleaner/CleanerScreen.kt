@@ -1,5 +1,6 @@
 package com.ferrofiles.app.ui.cleaner
 
+import android.os.Environment
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
@@ -34,7 +36,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,10 +83,14 @@ import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
 import com.ferrofiles.app.core.FileCategory
 import com.ferrofiles.app.core.isArchiveFile
+import com.ferrofiles.app.tools.FileConvertEngine
+import com.ferrofiles.app.tools.MediaCompressEngine
 import com.ferrofiles.app.ui.components.FerroGlassCard
 import com.ferrofiles.app.ui.components.FileExtensionIcon
 import com.ferrofiles.app.ui.components.formatBytes
 import com.ferrofiles.app.ui.theme.LocalFerroTheme
+import com.ferrofiles.app.ui.tools.FileConvertDialog
+import com.ferrofiles.app.ui.tools.PhotoCompressDialog
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -101,6 +109,7 @@ fun CleanerScreen(
     onOpenMedia: (List<FerroFileEntry>, Int) -> Unit = { _, _ -> },
     onOpenDocument: (FerroFileEntry) -> Unit = {},
     onOpenArchive: (FerroFileEntry) -> Unit = {},
+    onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
     bottomContentPadding: Dp = 0.dp
 ) {
     val context = LocalContext.current
@@ -127,6 +136,8 @@ fun CleanerScreen(
     val selectedJunkPaths = remember { mutableStateListOf<String>() }
 
     var pendingPermanentDelete by remember { mutableStateOf<List<String>>(emptyList()) }
+    var compressTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+    var convertTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
 
     LaunchedEffect(selectedSubTab, refreshTrigger, dupMinSizeBytes) {
         when (selectedSubTab) {
@@ -160,11 +171,17 @@ fun CleanerScreen(
         else -> selectedJunkPaths
     }
 
-    BackHandler(enabled = activeSelectedPaths.isNotEmpty() || pendingPermanentDelete.isNotEmpty()) {
-        if (pendingPermanentDelete.isNotEmpty()) {
-            pendingPermanentDelete = emptyList()
-        } else {
-            activeSelectedPaths.clear()
+    BackHandler(
+        enabled = compressTargets.isNotEmpty() ||
+            convertTargets.isNotEmpty() ||
+            pendingPermanentDelete.isNotEmpty() ||
+            activeSelectedPaths.isNotEmpty()
+    ) {
+        when {
+            compressTargets.isNotEmpty() -> compressTargets = emptyList()
+            convertTargets.isNotEmpty() -> convertTargets = emptyList()
+            pendingPermanentDelete.isNotEmpty() -> pendingPermanentDelete = emptyList()
+            else -> activeSelectedPaths.clear()
         }
     }
 
@@ -341,6 +358,28 @@ fun CleanerScreen(
                             FerroCoreBridge.shareFiles(context, activeSelectedEntries)
                         }) {
                             Icon(Icons.Default.Share, contentDescription = "Share Selected")
+                        }
+                        if (activeSelectedEntries.any { !it.isDirectory }) {
+                            IconButton(onClick = {
+                                onOpenFerroDrop(activeSelectedEntries.filter { !it.isDirectory })
+                                activeSelectedPaths.clear()
+                            }) {
+                                Icon(Icons.Default.WifiTethering, contentDescription = "Wi-Fi Drop")
+                            }
+                        }
+                        if (activeSelectedEntries.any { MediaCompressEngine.isCompressibleImage(it) }) {
+                            IconButton(onClick = {
+                                compressTargets = activeSelectedEntries.filter { MediaCompressEngine.isCompressibleImage(it) }
+                            }) {
+                                Icon(Icons.Default.Compress, contentDescription = "Compress Foto")
+                            }
+                        }
+                        if (FileConvertEngine.availableTargetsFor(activeSelectedEntries).isNotEmpty()) {
+                            IconButton(onClick = {
+                                convertTargets = activeSelectedEntries
+                            }) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = "Convert File")
+                            }
                         }
                         IconButton(onClick = {
                             executeTrash(activeSelectedPaths.toList())
@@ -805,6 +844,41 @@ fun CleanerScreen(
                 TextButton(onClick = { pendingPermanentDelete = emptyList() }) {
                     Text("Cancel")
                 }
+            }
+        )
+    }
+
+    if (compressTargets.isNotEmpty()) {
+        PhotoCompressDialog(
+            targets = compressTargets,
+            onDismiss = { compressTargets = emptyList() },
+            onCompleted = {
+                compressTargets = emptyList()
+                activeSelectedPaths.clear()
+                largeLoadedTick = -1
+                dupsLoadedKey = null
+                junkLoadedTick = -1
+                refreshTrigger++
+            }
+        )
+    }
+
+    if (convertTargets.isNotEmpty()) {
+        val outDir = remember(convertTargets) {
+            File(convertTargets.firstOrNull()?.path.orEmpty()).parent
+                ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath
+        }
+        FileConvertDialog(
+            targets = convertTargets,
+            currentDir = outDir,
+            onDismiss = { convertTargets = emptyList() },
+            onCompleted = {
+                convertTargets = emptyList()
+                activeSelectedPaths.clear()
+                largeLoadedTick = -1
+                dupsLoadedKey = null
+                junkLoadedTick = -1
+                refreshTrigger++
             }
         )
     }

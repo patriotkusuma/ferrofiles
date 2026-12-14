@@ -137,6 +137,7 @@ fun FerroApp(
     var showVaultScreen by remember { mutableStateOf(false) }
     var showRemoteScreen by remember { mutableStateOf(false) }
     var showFerroDropScreen by rememberSaveable { mutableStateOf(false) }
+    var isFerroDropPickMode by rememberSaveable { mutableStateOf(false) }
     var isAppLocked by remember { mutableStateOf(VaultKeyManager.isAppLockEnabled(context)) }
 
     var activeMediaQueue by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
@@ -368,6 +369,7 @@ fun FerroApp(
                             selected = false,
                             onClick = {
                                 drawerScope.launch { drawerState.close() }
+                                isFerroDropPickMode = false
                                 selectedTab = 0
                                 explorerNavRequest = vol.mountPath to ++navCounter
                             },
@@ -395,6 +397,7 @@ fun FerroApp(
                         selected = false,
                         onClick = {
                             drawerScope.launch { drawerState.close() }
+                            isFerroDropPickMode = false
                             selectedTab = 0
                             openTrashRequest++
                         },
@@ -429,6 +432,7 @@ fun FerroApp(
                         selected = false,
                         onClick = {
                             drawerScope.launch { drawerState.close() }
+                            isFerroDropPickMode = false
                             showVaultScreen = true
                         },
                         icon = {
@@ -455,6 +459,7 @@ fun FerroApp(
                         selected = false,
                         onClick = {
                             drawerScope.launch { drawerState.close() }
+                            isFerroDropPickMode = false
                             showRemoteScreen = true
                         },
                         icon = {
@@ -481,6 +486,7 @@ fun FerroApp(
                         selected = false,
                         onClick = {
                             drawerScope.launch { drawerState.close() }
+                            isFerroDropPickMode = false
                             showFerroDropScreen = true
                         },
                         icon = {
@@ -520,6 +526,7 @@ fun FerroApp(
                         selected = false,
                         onClick = {
                             drawerScope.launch { drawerState.close() }
+                            isFerroDropPickMode = false
                             showThemePicker = true
                         },
                         icon = { Icon(Icons.Default.Palette, contentDescription = null) },
@@ -644,7 +651,10 @@ fun FerroApp(
                         }
                         FloatingPillBottomBar(
                             selectedTab = selectedTab,
-                            onSelectTab = { selectedTab = it }
+                            onSelectTab = {
+                                selectedTab = it
+                                if (it != 0) isFerroDropPickMode = false
+                            }
                         )
                     }
                 }
@@ -815,6 +825,15 @@ fun FerroApp(
                                 onOpenRemote = { showRemoteScreen = true },
                                 onOpenVault = { showVaultScreen = true },
                                 onOpenFerroDrop = openFerroDropWith,
+                                isFerroDropPickMode = isFerroDropPickMode,
+                                onFinishFerroDropPick = { picked ->
+                                    isFerroDropPickMode = false
+                                    openFerroDropWith(picked)
+                                },
+                                onCancelFerroDropPick = {
+                                    isFerroDropPickMode = false
+                                    showFerroDropScreen = true
+                                },
                                 navigateRequest = explorerNavRequest,
                                 openTrashRequest = openTrashRequest,
                                 onConsumeNavRequest = { explorerNavRequest = null },
@@ -830,6 +849,7 @@ fun FerroApp(
                                 onOpenMedia = onOpenMedia,
                                 onOpenDocument = { activeDocEntry = it },
                                 onOpenArchive = { activeArchiveEntry = it },
+                                onOpenFerroDrop = openFerroDropWith,
                                 bottomContentPadding = padding.calculateBottomPadding()
                             )
                             TopDestination.STORAGE -> StorageScreen(
@@ -882,27 +902,6 @@ fun FerroApp(
             }
         }
 
-        if (showFerroDropScreen) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {}
-            ) {
-                FerroDropScreen(
-                    onBack = { showFerroDropScreen = false },
-                    onPickMoreFiles = {
-                        showFerroDropScreen = false
-                        selectedTab = 0
-                    },
-                    onOpenReceivedFolder = { dir ->
-                        showFerroDropScreen = false
-                        selectedTab = 0
-                        explorerNavRequest = dir to ++navCounter
-                    }
-                )
-            }
-        }
-
         val archiveEntry = activeArchiveEntry
         if (archiveEntry != null) {
             Box(
@@ -928,6 +927,7 @@ fun FerroApp(
             ) {
                 DocumentPreviewScreen(
                     entry = docEntry,
+                    onOpenFerroDrop = openFerroDropWith,
                     onBack = { activeDocEntry = null }
                 )
             }
@@ -942,7 +942,31 @@ fun FerroApp(
                 MediaPlayerScreen(
                     entries = activeMediaQueue,
                     initialIndex = activeMediaIndex,
+                    onOpenFerroDrop = openFerroDropWith,
                     onBack = { activeMediaQueue = emptyList() }
+                )
+            }
+        }
+
+        if (showFerroDropScreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {}
+            ) {
+                FerroDropScreen(
+                    onBack = { showFerroDropScreen = false },
+                    onPickMoreFiles = {
+                        showFerroDropScreen = false
+                        isFerroDropPickMode = true
+                        selectedTab = 0
+                    },
+                    onOpenReceivedFolder = { dir ->
+                        showFerroDropScreen = false
+                        isFerroDropPickMode = false
+                        selectedTab = 0
+                        explorerNavRequest = dir to ++navCounter
+                    }
                 )
             }
         }

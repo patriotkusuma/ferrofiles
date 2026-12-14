@@ -54,7 +54,12 @@ enum class ConvertTargetFormat(
     HTML_TO_TXT("Ekstrak Teks (.txt)", "TXT", "txt", "text/plain"),
 
     CSV_TO_TSV("Konversi ke TSV", "TSV", "tsv", "text/tab-separated-values"),
-    TSV_TO_CSV("Konversi ke CSV", "CSV", "csv", "text/csv")
+    TSV_TO_CSV("Konversi ke CSV", "CSV", "csv", "text/csv"),
+
+    VIDEO_TO_MP4_720P("Kompres Video 720p • MP4", "MP4 720p", "mp4", "video/mp4"),
+    VIDEO_TO_MP4_480P("Kompres Video 480p • Ringan WA", "MP4 480p", "mp4", "video/mp4"),
+    VIDEO_TO_AUDIO_M4A("Ekstrak Audio • .m4a AAC", "Audio M4A", "m4a", "audio/mp4"),
+    AUDIO_TO_M4A("Convert ke .m4a (AAC)", "M4A (AAC)", "m4a", "audio/mp4")
 }
 
 data class ConvertBatchResult(
@@ -109,6 +114,18 @@ object FileConvertEngine {
 
         if (exts.all { it in PDF_EXTENSIONS }) {
             return listOf(ConvertTargetFormat.PDF_TO_PNG, ConvertTargetFormat.PDF_TO_JPG)
+        }
+
+        if (exts.all { it in MediaTranscodeEngine.VIDEO_EXTENSIONS }) {
+            return listOf(
+                ConvertTargetFormat.VIDEO_TO_MP4_720P,
+                ConvertTargetFormat.VIDEO_TO_MP4_480P,
+                ConvertTargetFormat.VIDEO_TO_AUDIO_M4A
+            )
+        }
+
+        if (exts.all { it in MediaTranscodeEngine.AUDIO_EXTENSIONS }) {
+            return listOf(ConvertTargetFormat.AUDIO_TO_M4A)
         }
 
         if (exts.all { it in HTML_EXTENSIONS }) {
@@ -931,11 +948,15 @@ object FileConvertEngine {
 
                 val res = runCatching {
                     convertSingleEntry(
+                        context = context,
                         srcFile = srcFile,
                         srcExt = extensionOf(entry),
                         target = target,
                         destDir = destDir,
-                        customStem = customStem
+                        customStem = customStem,
+                        onMediaProgress = { pct ->
+                            onProgress(index, total, "${entry.name} ($pct%)")
+                        }
                     )
                 }
 
@@ -972,11 +993,13 @@ object FileConvertEngine {
     }
 
     private suspend fun convertSingleEntry(
+        context: Context,
         srcFile: File,
         srcExt: String,
         target: ConvertTargetFormat,
         destDir: File,
-        customStem: String?
+        customStem: String?,
+        onMediaProgress: suspend (Int) -> Unit = {}
     ): List<String> {
         val stem = customStem ?: srcFile.nameWithoutExtension.ifBlank { srcFile.name.ifBlank { "output" } }
         return when (target) {
@@ -1059,6 +1082,23 @@ object FileConvertEngine {
                 val outFile = MediaCompressEngine.ensureUniqueFile(destDir, "$stem.csv")
                 val raw = readTextBounded(srcFile)
                 outFile.writeText(tsvToCsv(raw))
+                listOf(outFile.absolutePath)
+            }
+
+            ConvertTargetFormat.VIDEO_TO_MP4_720P,
+            ConvertTargetFormat.VIDEO_TO_MP4_480P,
+            ConvertTargetFormat.VIDEO_TO_AUDIO_M4A,
+            ConvertTargetFormat.AUDIO_TO_M4A -> {
+                val transcodeTarget = MediaTranscodeTarget.fromConvertFormat(target)
+                    ?: error("Target transkode tidak didukung: $target")
+                val outFile = MediaTranscodeEngine.transcodeSingleFile(
+                    context = context,
+                    srcFile = srcFile,
+                    target = transcodeTarget,
+                    destDir = destDir,
+                    customStem = customStem,
+                    onItemPercent = onMediaProgress
+                )
                 listOf(outFile.absolutePath)
             }
 

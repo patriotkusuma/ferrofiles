@@ -304,6 +304,63 @@ class FerroDropProtocolTest {
         }
     }
 
+    @Test
+    fun ferroDropClient_sendFilesToPeer_succeedsAndEnforcesPin401() {
+        val payloadBin = ByteArray(135_000) { idx -> ((idx * 17 + 5) and 0xFF).toByte() }
+        val payloadTxt = "Kirim peer-to-peer langsung via FerroDropClient!".toByteArray(StandardCharsets.UTF_8)
+
+        val f1 = File(shareDir, "peer_video.bin").apply { writeBytes(payloadBin) }
+        val f2 = File(shareDir, "catatan peer.txt").apply { writeBytes(payloadTxt) }
+
+        val server = FerroDropServer(
+            dropDirectory = dropDir,
+            deviceName = "PeerReceiver",
+            preferredPort = 0,
+            initialPinEnabled = false,
+            initialPinCode = "5619"
+        )
+        activeServer = server
+        val port = server.start()
+        val peerUrl = "http://127.0.0.1:$port"
+
+        val progressSnapshots = mutableListOf<Triple<Int, Int, String>>()
+        val openResult = FerroDropClient.sendFilesToPeer(
+            peerUrl = peerUrl,
+            files = listOf(f1, f2)
+        ) { done, total, name ->
+            progressSnapshots.add(Triple(done, total, name))
+        }
+
+        assertTrue(openResult is SendResult.Success)
+        val successOpen = openResult as SendResult.Success
+        assertEquals(2, successOpen.sentCount)
+        assertEquals(payloadBin.size.toLong() + payloadTxt.size.toLong(), successOpen.bytesSent)
+        assertTrue(progressSnapshots.any { it.first == 2 && it.second == 2 && it.third == "catatan peer.txt" })
+        assertArrayEquals(payloadBin, File(dropDir, "peer_video.bin").readBytes())
+        assertArrayEquals(payloadTxt, File(dropDir, "catatan peer.txt").readBytes())
+
+        // Enable PIN on receiver -> missing or wrong PIN must yield PinRequired (HTTP 401)
+        server.updatePinConfig(enabled = true, code = "5619")
+
+        val noPinResult = FerroDropClient.sendFilesToPeer(peerUrl = peerUrl, files = listOf(f1), pin = null)
+        assertTrue(noPinResult is SendResult.PinRequired)
+
+        val wrongPinResult = FerroDropClient.sendFilesToPeer(peerUrl = peerUrl, files = listOf(f1), pin = "0000")
+        assertTrue(wrongPinResult is SendResult.PinRequired)
+
+        val validPinResult = FerroDropClient.sendFilesToPeer(peerUrl = peerUrl, files = listOf(f1), pin = "5619")
+        assertTrue(validPinResult is SendResult.Success)
+        assertArrayEquals(payloadBin, File(dropDir, "peer_video (1).bin").readBytes())
+
+        // Direct large POST /api/upload without pre-flight must still receive clean 401 (no TCP RST)
+        val directLarge401 = httpPost(
+            url = "$peerUrl/api/upload",
+            headers = mapOf("X-File-Name" to "large_blocked.bin"),
+            body = payloadBin
+        )
+        assertEquals(401, directLarge401.status)
+    }
+
     private data class HttpTestResponse(
         val status: Int,
         val body: ByteArray,
