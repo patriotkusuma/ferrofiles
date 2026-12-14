@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -93,6 +94,7 @@ import com.ferrofiles.app.remote.RemoteScreen
 import com.ferrofiles.app.security.BiometricHelper
 import com.ferrofiles.app.security.VaultKeyManager
 import com.ferrofiles.app.service.ArchiveWorkService
+import com.ferrofiles.app.service.FerroDropService
 import com.ferrofiles.app.ui.archive.ArchiveViewerScreen
 import com.ferrofiles.app.ui.cleaner.CleanerScreen
 import com.ferrofiles.app.ui.components.FerroGlassCard
@@ -101,6 +103,7 @@ import com.ferrofiles.app.ui.components.formatBytes
 import com.ferrofiles.app.ui.explorer.ExplorerScreen
 import com.ferrofiles.app.ui.gallery.GalleryScreen
 import com.ferrofiles.app.ui.player.MediaPlayerScreen
+import com.ferrofiles.app.ui.share.FerroDropScreen
 import com.ferrofiles.app.ui.storage.StorageScreen
 import com.ferrofiles.app.ui.storage.StorageVolumeHelper
 import com.ferrofiles.app.ui.theme.FerroBackground
@@ -133,6 +136,7 @@ fun FerroApp(
     var showThemePicker by remember { mutableStateOf(false) }
     var showVaultScreen by remember { mutableStateOf(false) }
     var showRemoteScreen by remember { mutableStateOf(false) }
+    var showFerroDropScreen by rememberSaveable { mutableStateOf(false) }
     var isAppLocked by remember { mutableStateOf(VaultKeyManager.isAppLockEnabled(context)) }
 
     var activeMediaQueue by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
@@ -265,7 +269,20 @@ fun FerroApp(
     var openTrashRequest by remember { mutableIntStateOf(0) }
     var navCounter by remember { mutableIntStateOf(0) }
 
-    val hasScreenOverlay = showVaultScreen ||
+    val openFerroDropWith: (List<FerroFileEntry>) -> Unit = { entries ->
+        val shareable = entries.filter { !it.isDirectory }
+        if (FerroDropService.state.value.isRunning) {
+            if (shareable.isNotEmpty()) {
+                FerroDropService.addFiles(shareable)
+            }
+        } else {
+            FerroDropService.start(context, shareable)
+        }
+        showFerroDropScreen = true
+    }
+
+    val hasScreenOverlay = showFerroDropScreen ||
+        showVaultScreen ||
         showRemoteScreen ||
         activeArchiveEntry != null ||
         activeDocEntry != null ||
@@ -452,6 +469,32 @@ fun FerroApp(
                                 Text("Remote & Cloud Storage", fontWeight = FontWeight.SemiBold)
                                 Text(
                                     text = "SFTP • WebDAV • Cloud Bridge",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        colors = drawerItemColors,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    )
+                    NavigationDrawerItem(
+                        selected = false,
+                        onClick = {
+                            drawerScope.launch { drawerState.close() }
+                            showFerroDropScreen = true
+                        },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Default.WifiTethering,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        label = {
+                            Column {
+                                Text("Wi-Fi Share (FerroDrop)", fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = "Android ↔ iOS • PC • Mac • Offline LAN",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -771,6 +814,7 @@ fun FerroApp(
                                 onOpenArchive = { activeArchiveEntry = it },
                                 onOpenRemote = { showRemoteScreen = true },
                                 onOpenVault = { showVaultScreen = true },
+                                onOpenFerroDrop = openFerroDropWith,
                                 navigateRequest = explorerNavRequest,
                                 openTrashRequest = openTrashRequest,
                                 onConsumeNavRequest = { explorerNavRequest = null },
@@ -779,6 +823,7 @@ fun FerroApp(
                             )
                             TopDestination.GALLERY -> GalleryScreen(
                                 onOpenMedia = onOpenMedia,
+                                onOpenFerroDrop = openFerroDropWith,
                                 bottomContentPadding = padding.calculateBottomPadding()
                             )
                             TopDestination.CLEANER -> CleanerScreen(
@@ -834,6 +879,27 @@ fun FerroApp(
                     .pointerInput(Unit) {}
             ) {
                 RemoteScreen(onBack = { showRemoteScreen = false })
+            }
+        }
+
+        if (showFerroDropScreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {}
+            ) {
+                FerroDropScreen(
+                    onBack = { showFerroDropScreen = false },
+                    onPickMoreFiles = {
+                        showFerroDropScreen = false
+                        selectedTab = 0
+                    },
+                    onOpenReceivedFolder = { dir ->
+                        showFerroDropScreen = false
+                        selectedTab = 0
+                        explorerNavRequest = dir to ++navCounter
+                    }
+                )
             }
         }
 

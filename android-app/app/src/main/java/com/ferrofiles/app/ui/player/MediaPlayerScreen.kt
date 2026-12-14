@@ -13,10 +13,20 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -54,7 +64,9 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,22 +81,30 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -95,15 +115,20 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
+import coil3.size.Precision
 import com.ferrofiles.app.bridge.WhatsAppShareHelper
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
 import com.ferrofiles.app.core.FileCategory
 import com.ferrofiles.app.ui.components.formatBytes
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 object MediaPipController {
     @Volatile
@@ -143,6 +168,8 @@ fun MediaPlayerScreen(
 
     var controlsVisible by remember { mutableStateOf(true) }
     var isLocked by remember { mutableStateOf(false) }
+    var activeImageScale by remember { mutableFloatStateOf(1f) }
+    var imageResetToken by remember { mutableIntStateOf(0) }
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
     var showSpeedMenu by remember { mutableStateOf(false) }
     var showWaMenu by remember { mutableStateOf(false) }
@@ -171,6 +198,11 @@ fun MediaPlayerScreen(
     }
 
     val isCurrentPlayable = currentEntry.category == FileCategory.VIDEO || currentEntry.category == FileCategory.AUDIO
+    val isCurrentImage = currentEntry.category == FileCategory.IMAGE
+
+    LaunchedEffect(pagerState.currentPage) {
+        activeImageScale = 1f
+    }
 
     val exoPlayer = remember(currentEntry.path, isCurrentPlayable, subtitleUri) {
         if (isCurrentPlayable) {
@@ -280,6 +312,7 @@ fun MediaPlayerScreen(
                 }
             }
             .clickable(
+                enabled = !isCurrentImage || isLocked,
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = { controlsVisible = !controlsVisible }
@@ -287,7 +320,7 @@ fun MediaPlayerScreen(
     ) {
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = !isLocked,
+            userScrollEnabled = !isLocked && activeImageScale <= 1.05f,
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = entries[page]
@@ -317,36 +350,24 @@ fun MediaPlayerScreen(
                             modifier = Modifier.fillMaxSize()
                         )
                     } else {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(32.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(120.dp)
-                                    .clip(RoundedCornerShape(32.dp))
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.AudioFile,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(64.dp)
-                                )
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            Text(
-                                text = item.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        AudioPreviewCard(name = item.name)
                     }
+                } else if (item.category == FileCategory.IMAGE) {
+                    ZoomableImagePage(
+                        item = item,
+                        isActivePage = isActivePage,
+                        isLocked = isLocked,
+                        isPagerScrolling = pagerState.isScrollInProgress,
+                        resetToken = imageResetToken,
+                        onScaleChanged = { newScale ->
+                            if (isActivePage) {
+                                activeImageScale = newScale
+                            }
+                        },
+                        onToggleControls = { controlsVisible = !controlsVisible }
+                    )
+                } else if (item.category == FileCategory.AUDIO) {
+                    AudioPreviewCard(name = item.name)
                 } else {
                     AsyncImage(
                         model = File(item.thumbnailPath ?: item.path),
@@ -355,6 +376,33 @@ fun MediaPlayerScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 }
+            }
+        }
+
+        // Image Zoom Pill (shown when zoomed in)
+        AnimatedVisibility(
+            visible = isCurrentImage && activeImageScale > 1.05f && !isLocked,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (controlsVisible) 68.dp else 24.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = Color.Black.copy(alpha = 0.72f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { imageResetToken++ }
+            ) {
+                Text(
+                    text = String.format(Locale.US, "%.1fx • Reset", activeImageScale),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
             }
         }
 
@@ -794,6 +842,287 @@ fun MediaPlayerScreen(
             }
         }
     }
+}
+
+@Composable
+private fun AudioPreviewCard(name: String) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier.padding(32.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(120.dp)
+                .clip(RoundedCornerShape(32.dp))
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.20f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.AudioFile,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(64.dp)
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = name,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ZoomableImagePage(
+    item: FerroFileEntry,
+    isActivePage: Boolean,
+    isLocked: Boolean,
+    isPagerScrolling: Boolean,
+    resetToken: Int,
+    onScaleChanged: (Float) -> Unit,
+    onToggleControls: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val maxImageDimPx = remember(context) {
+        val dm = context.resources.displayMetrics
+        maxOf(dm.widthPixels, dm.heightPixels).coerceIn(1080, 2048)
+    }
+
+    val imageRequest = remember(item.path, item.mtimeEpochSec, context, maxImageDimPx) {
+        ImageRequest.Builder(context)
+            .data(File(item.path))
+            .size(maxImageDimPx, maxImageDimPx)
+            .precision(Precision.INEXACT)
+            .crossfade(true)
+            .memoryCacheKey("viewer_${item.path}_${item.mtimeEpochSec}_$maxImageDimPx")
+            .build()
+    }
+
+    var scale by remember(item.path) { mutableFloatStateOf(1f) }
+    var offsetX by remember(item.path) { mutableFloatStateOf(0f) }
+    var offsetY by remember(item.path) { mutableFloatStateOf(0f) }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    var imageSize by remember(item.path) { mutableStateOf(IntSize.Zero) }
+    var isLoading by remember(item.path) { mutableStateOf(true) }
+    var activeAnimJob by remember { mutableStateOf<Job?>(null) }
+
+    val latestIsPagerScrolling by rememberUpdatedState(isPagerScrolling)
+    val latestOnToggleControls by rememberUpdatedState(onToggleControls)
+
+    fun animateTo(targetScale: Float, targetX: Float, targetY: Float, durationMs: Int = 220) {
+        activeAnimJob?.cancel()
+        activeAnimJob = scope.launch {
+            val startScale = scale
+            val startX = offsetX
+            val startY = offsetY
+            val anim = Animatable(0f)
+            anim.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+            ) {
+                val t = value
+                scale = startScale + (targetScale - startScale) * t
+                offsetX = startX + (targetX - startX) * t
+                offsetY = startY + (targetY - startY) * t
+            }
+        }
+    }
+
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+            activeAnimJob?.cancel()
+            scale = 1f
+            offsetX = 0f
+            offsetY = 0f
+        }
+    }
+
+    LaunchedEffect(resetToken) {
+        if (resetToken > 0 && isActivePage && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+            animateTo(1f, 0f, 0f)
+        }
+    }
+
+    LaunchedEffect(scale, isActivePage) {
+        if (isActivePage) {
+            onScaleChanged(scale)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .onSizeChanged { containerSize = it }
+            .pointerInput(item.path, isLocked) {
+                if (isLocked) return@pointerInput
+                detectTapGestures(
+                    onTap = { latestOnToggleControls() },
+                    onDoubleTap = { tapOffset ->
+                        val targetScale = if (scale > 1.05f) 1f else 2.5f
+                        val (targetX, targetY) = if (targetScale <= 1.05f) {
+                            0f to 0f
+                        } else {
+                            val centerX = containerSize.width / 2f
+                            val centerY = containerSize.height / 2f
+                            val rawX = (centerX - tapOffset.x) * (targetScale - 1f)
+                            val rawY = (centerY - tapOffset.y) * (targetScale - 1f)
+                            clampImageOffset(rawX, rawY, targetScale, containerSize, imageSize)
+                        }
+                        animateTo(targetScale, targetX, targetY)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(item.path, isLocked) {
+                    if (isLocked) return@pointerInput
+                    awaitEachGesture {
+                        var zoom = 1f
+                        var pan = Offset.Zero
+                        var pastTouchSlop = false
+                        val touchSlop = viewConfiguration.touchSlop
+
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            val canceled = event.changes.any { it.isConsumed }
+                            val pressedCount = event.changes.count { it.pressed }
+
+                            if (pressedCount >= 2 && !(latestIsPagerScrolling && !pastTouchSlop)) {
+                                pastTouchSlop = true
+                            }
+
+                            if (!canceled || pressedCount >= 2) {
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+
+                                if (!pastTouchSlop) {
+                                    zoom *= zoomChange
+                                    pan += panChange
+                                    val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                    val zoomMotion = abs(1f - zoom) * centroidSize
+                                    val panMotion = pan.getDistance()
+                                    if ((zoomMotion > touchSlop && !latestIsPagerScrolling) ||
+                                        (panMotion > touchSlop && scale > 1.05f)
+                                    ) {
+                                        pastTouchSlop = true
+                                    }
+                                }
+
+                                if (pastTouchSlop) {
+                                    val shouldHandle = pressedCount >= 2 || scale > 1.05f
+                                    if (shouldHandle) {
+                                        val centroid = event.calculateCentroid(useCurrent = false)
+                                        if (centroid.isSpecified && (zoomChange != 1f || panChange != Offset.Zero)) {
+                                            activeAnimJob?.cancel()
+                                            val oldScale = scale
+                                            val newScale = (oldScale * zoomChange).coerceIn(1f, 5f)
+                                            val k = newScale / oldScale
+                                            val cx = centroid.x - containerSize.width / 2f
+                                            val cy = centroid.y - containerSize.height / 2f
+                                            val rawX = offsetX * k + cx * (1f - k) + panChange.x
+                                            val rawY = offsetY * k + cy * (1f - k) + panChange.y
+                                            val (clampedX, clampedY) = clampImageOffset(
+                                                rawX = rawX,
+                                                rawY = rawY,
+                                                scale = newScale,
+                                                containerSize = containerSize,
+                                                imageSize = imageSize
+                                            )
+                                            scale = newScale
+                                            offsetX = clampedX
+                                            offsetY = clampedY
+                                        }
+                                        event.changes.forEach {
+                                            if (it.positionChanged() || pressedCount >= 2) {
+                                                it.consume()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } while ((!canceled || pressedCount >= 2) && event.changes.any { it.pressed })
+
+                        if (scale <= 1.05f && (scale != 1f || offsetX != 0f || offsetY != 0f)) {
+                            animateTo(1f, 0f, 0f, durationMs = 160)
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = imageRequest,
+                contentDescription = item.name,
+                contentScale = ContentScale.Fit,
+                onLoading = { isLoading = true },
+                onSuccess = { state ->
+                    isLoading = false
+                    val img = state.result.image
+                    if (img.width > 0 && img.height > 0) {
+                        imageSize = IntSize(img.width, img.height)
+                    }
+                },
+                onError = { isLoading = false },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offsetX
+                        translationY = offsetY
+                    }
+            )
+        }
+
+        if (isLoading) {
+            CircularProgressIndicator(
+                color = Color.White.copy(alpha = 0.75f),
+                strokeWidth = 2.5.dp,
+                modifier = Modifier.size(32.dp)
+            )
+        }
+    }
+}
+
+private fun clampImageOffset(
+    rawX: Float,
+    rawY: Float,
+    scale: Float,
+    containerSize: IntSize,
+    imageSize: IntSize
+): Pair<Float, Float> {
+    if (scale <= 1f || containerSize.width <= 0 || containerSize.height <= 0) {
+        return 0f to 0f
+    }
+    val containerW = containerSize.width.toFloat()
+    val containerH = containerSize.height.toFloat()
+
+    val (contentW, contentH) = if (imageSize.width > 0 && imageSize.height > 0) {
+        val imageRatio = imageSize.width.toFloat() / imageSize.height.toFloat()
+        val containerRatio = containerW / containerH
+        if (imageRatio > containerRatio) {
+            containerW to (containerW / imageRatio)
+        } else {
+            (containerH * imageRatio) to containerH
+        }
+    } else {
+        containerW to containerH
+    }
+
+    val maxOffsetX = ((contentW * scale - containerW) / 2f).coerceAtLeast(0f)
+    val maxOffsetY = ((contentH * scale - containerH) / 2f).coerceAtLeast(0f)
+    return rawX.coerceIn(-maxOffsetX, maxOffsetX) to rawY.coerceIn(-maxOffsetY, maxOffsetY)
 }
 
 @Composable

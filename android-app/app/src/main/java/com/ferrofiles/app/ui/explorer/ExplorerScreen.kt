@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
@@ -66,6 +67,7 @@ import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -122,6 +124,8 @@ import com.ferrofiles.app.core.TrashItem
 import com.ferrofiles.app.core.isArchiveFile
 import com.ferrofiles.app.security.VaultKeyManager
 import com.ferrofiles.app.service.ArchiveWorkService
+import com.ferrofiles.app.tools.FileConvertEngine
+import com.ferrofiles.app.tools.MediaCompressEngine
 import com.ferrofiles.app.ui.archive.CreateArchiveDialog
 import com.ferrofiles.app.ui.archive.SmartExtractDialog
 import com.ferrofiles.app.ui.components.FerroGlassCard
@@ -130,6 +134,8 @@ import com.ferrofiles.app.ui.components.formatBytes
 import com.ferrofiles.app.ui.components.formatEpochSec
 import com.ferrofiles.app.ui.storage.StorageVolumeHelper
 import com.ferrofiles.app.ui.theme.LocalFerroTheme
+import com.ferrofiles.app.ui.tools.FileConvertDialog
+import com.ferrofiles.app.ui.tools.PhotoCompressDialog
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -180,6 +186,7 @@ fun ExplorerScreen(
     onOpenArchive: (FerroFileEntry) -> Unit = {},
     onOpenRemote: () -> Unit = {},
     onOpenVault: () -> Unit = {},
+    onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
     navigateRequest: Pair<String, Int>? = null,
     openTrashRequest: Int = 0,
     onConsumeNavRequest: () -> Unit = {},
@@ -236,6 +243,9 @@ fun ExplorerScreen(
     var propertiesTarget by remember { mutableStateOf<FerroFileEntry?>(null) }
     var smartExtractTarget by remember { mutableStateOf<Pair<FerroFileEntry, String>?>(null) }
     var createArchiveRequest by remember { mutableStateOf<Pair<List<String>, String>?>(null) }
+    var compressTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+    var convertTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+    var convertTargetDir by remember { mutableStateOf("") }
 
     val activeTab = tabs.getOrElse(activeTabIndex) { tabs.first() }
     val currentVolume = remember(activeTab.path, mountedVolumes) {
@@ -254,7 +264,8 @@ fun ExplorerScreen(
     val hasOpenDialog = whatsAppTargets.isNotEmpty() || showNewFolderDialog || showNewFileDialog ||
         showBatchRenameDialog || showTrashDialog ||
         renameTarget != null || deleteTargets.isNotEmpty() || propertiesTarget != null ||
-        smartExtractTarget != null || createArchiveRequest != null
+        smartExtractTarget != null || createArchiveRequest != null ||
+        compressTargets.isNotEmpty() || convertTargets.isNotEmpty()
 
     BackHandler(enabled = !isOverlayActive && (hasOpenDialog || searchQuery.isNotBlank() || selectedPaths.isNotEmpty() || activeTab.path != currentVolumeRoot)) {
         when {
@@ -268,6 +279,8 @@ fun ExplorerScreen(
             propertiesTarget != null -> propertiesTarget = null
             smartExtractTarget != null -> smartExtractTarget = null
             createArchiveRequest != null -> createArchiveRequest = null
+            compressTargets.isNotEmpty() -> compressTargets = emptyList()
+            convertTargets.isNotEmpty() -> convertTargets = emptyList()
             searchQuery.isNotBlank() -> searchQuery = ""
             selectedPaths.isNotEmpty() -> selectedPaths.clear()
             activeTab.path != currentVolumeRoot -> {
@@ -997,6 +1010,29 @@ fun ExplorerScreen(
                         }) {
                             Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send to WhatsApp")
                         }
+                        if (selectedEntries.any { !it.isDirectory }) {
+                            IconButton(onClick = {
+                                onOpenFerroDrop(selectedEntries.filter { !it.isDirectory })
+                                selectedPaths.clear()
+                            }) {
+                                Icon(Icons.Default.WifiTethering, contentDescription = "Wi-Fi Drop")
+                            }
+                        }
+                        if (selectedEntries.any { MediaCompressEngine.isCompressibleImage(it) }) {
+                            IconButton(onClick = {
+                                compressTargets = selectedEntries.filter { MediaCompressEngine.isCompressibleImage(it) }
+                            }) {
+                                Icon(Icons.Default.Compress, contentDescription = "Compress Foto")
+                            }
+                        }
+                        if (FileConvertEngine.availableTargetsFor(selectedEntries).isNotEmpty()) {
+                            IconButton(onClick = {
+                                convertTargetDir = activeTab.path
+                                convertTargets = selectedEntries
+                            }) {
+                                Icon(Icons.Default.SwapHoriz, contentDescription = "Convert File")
+                            }
+                        }
                         IconButton(onClick = {
                             clipboard = ClipboardState(selectedPaths.toList(), isCut = false)
                             selectedPaths.clear()
@@ -1238,6 +1274,12 @@ fun ExplorerScreen(
                                             onMove = { clipboard = ClipboardState(listOf(entry.path), isCut = true) },
                                             onShare = { FerroCoreBridge.shareFiles(context, listOf(entry)) },
                                             onWhatsApp = { whatsAppTargets = listOf(entry) },
+                                            onWifiShare = { onOpenFerroDrop(listOf(entry)) },
+                                            onCompressPhoto = { compressTargets = listOf(entry) },
+                                            onConvertFile = {
+                                                convertTargetDir = activeTab.path
+                                                convertTargets = listOf(entry)
+                                            },
                                             onProperties = { propertiesTarget = entry },
                                             onCreateArchive = { createArchiveRequest = listOf(entry.path) to activeTab.path },
                                             onBrowseArchive = { onOpenArchive(entry) },
@@ -1418,6 +1460,12 @@ fun ExplorerScreen(
                                             onMove = { clipboard = ClipboardState(listOf(entry.path), isCut = true) },
                                             onShare = { FerroCoreBridge.shareFiles(context, listOf(entry)) },
                                             onWhatsApp = { whatsAppTargets = listOf(entry) },
+                                            onWifiShare = { onOpenFerroDrop(listOf(entry)) },
+                                            onCompressPhoto = { compressTargets = listOf(entry) },
+                                            onConvertFile = {
+                                                convertTargetDir = secondaryPath
+                                                convertTargets = listOf(entry)
+                                            },
                                             onProperties = { propertiesTarget = entry },
                                             onCreateArchive = { createArchiveRequest = listOf(entry.path) to secondaryPath },
                                             onBrowseArchive = { onOpenArchive(entry) },
@@ -1581,6 +1629,12 @@ fun ExplorerScreen(
                                         onMove = { clipboard = ClipboardState(listOf(entry.path), isCut = true) },
                                         onShare = { FerroCoreBridge.shareFiles(context, listOf(entry)) },
                                         onWhatsApp = { whatsAppTargets = listOf(entry) },
+                                        onWifiShare = { onOpenFerroDrop(listOf(entry)) },
+                                        onCompressPhoto = { compressTargets = listOf(entry) },
+                                        onConvertFile = {
+                                            convertTargetDir = activeTab.path
+                                            convertTargets = listOf(entry)
+                                        },
                                         onProperties = { propertiesTarget = entry },
                                         onCreateArchive = { createArchiveRequest = listOf(entry.path) to activeTab.path },
                                         onBrowseArchive = { onOpenArchive(entry) },
@@ -1716,6 +1770,12 @@ fun ExplorerScreen(
                                         onMove = { clipboard = ClipboardState(listOf(entry.path), isCut = true) },
                                         onShare = { FerroCoreBridge.shareFiles(context, listOf(entry)) },
                                         onWhatsApp = { whatsAppTargets = listOf(entry) },
+                                        onWifiShare = { onOpenFerroDrop(listOf(entry)) },
+                                        onCompressPhoto = { compressTargets = listOf(entry) },
+                                        onConvertFile = {
+                                            convertTargetDir = activeTab.path
+                                            convertTargets = listOf(entry)
+                                        },
                                         onProperties = { propertiesTarget = entry },
                                         onCreateArchive = { createArchiveRequest = listOf(entry.path) to activeTab.path },
                                         onBrowseArchive = { onOpenArchive(entry) },
@@ -2047,6 +2107,31 @@ fun ExplorerScreen(
             }
         )
     }
+
+    if (compressTargets.isNotEmpty()) {
+        PhotoCompressDialog(
+            targets = compressTargets,
+            onDismiss = { compressTargets = emptyList() },
+            onCompleted = {
+                compressTargets = emptyList()
+                selectedPaths.clear()
+                refreshTrigger++
+            }
+        )
+    }
+
+    if (convertTargets.isNotEmpty()) {
+        FileConvertDialog(
+            targets = convertTargets,
+            currentDir = convertTargetDir.ifBlank { activeTab.path },
+            onDismiss = { convertTargets = emptyList() },
+            onCompleted = {
+                convertTargets = emptyList()
+                selectedPaths.clear()
+                refreshTrigger++
+            }
+        )
+    }
 }
 
 @Composable
@@ -2060,6 +2145,9 @@ private fun EntryActionDropdown(
     onMove: () -> Unit,
     onShare: () -> Unit,
     onWhatsApp: () -> Unit,
+    onWifiShare: () -> Unit = {},
+    onCompressPhoto: () -> Unit = {},
+    onConvertFile: () -> Unit = {},
     onProperties: () -> Unit,
     onCreateArchive: () -> Unit,
     onBrowseArchive: () -> Unit,
@@ -2129,6 +2217,28 @@ private fun EntryActionDropdown(
                 colors = itemColors,
                 onClick = { onDismiss(); onWhatsApp() }
             )
+            DropdownMenuItem(
+                text = { Text("Wi-Fi Share (QR)") },
+                leadingIcon = { Icon(Icons.Default.WifiTethering, contentDescription = null) },
+                colors = itemColors,
+                onClick = { onDismiss(); onWifiShare() }
+            )
+            if (MediaCompressEngine.isCompressibleImage(entry)) {
+                DropdownMenuItem(
+                    text = { Text("Compress Foto") },
+                    leadingIcon = { Icon(Icons.Default.Compress, contentDescription = null) },
+                    colors = itemColors,
+                    onClick = { onDismiss(); onCompressPhoto() }
+                )
+            }
+            if (FileConvertEngine.availableTargetsFor(listOf(entry)).isNotEmpty()) {
+                DropdownMenuItem(
+                    text = { Text("Convert File") },
+                    leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
+                    colors = itemColors,
+                    onClick = { onDismiss(); onConvertFile() }
+                )
+            }
         }
         DropdownMenuItem(
             text = { Text("Properties") },

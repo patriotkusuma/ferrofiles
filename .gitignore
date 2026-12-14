@@ -24,3 +24,12 @@ android-app/app/release/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Promo video (Remotion) build/cache & voice audition scraps
+promo-video/node_modules/
+promo-video/.remotion/
+promo-video/out/
+promo-video/public/audio/voice_test/
+promo-video/public/audio/vo_v3/
+promo-video/public/audio/bgm_35s.mp3
+promo-video/public/audio/tts_*.mp3

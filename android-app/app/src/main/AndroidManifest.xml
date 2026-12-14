@@ -28,6 +28,9 @@
 
     <!-- Optional Remote SFTP / WebDAV / Cloud Storage (Local Core remains 100% offline) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- Package visibility for direct WhatsApp / WA Business sharing -->
     <queries>
@@ -147,6 +150,12 @@
         <!-- Foreground Archive Compression / Extraction Progress & Cancel Service -->
         <service
             android:name=".service.ArchiveWorkService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Foreground FerroDrop Cross-Platform Wi-Fi Share HTTP + mDNS Service -->
+        <service
+            android:name=".service.FerroDropService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

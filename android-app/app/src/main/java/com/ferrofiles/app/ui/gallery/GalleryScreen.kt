@@ -1,6 +1,7 @@
 package com.ferrofiles.app.ui.gallery
 
 import android.media.MediaMetadataRetriever
+import android.os.Environment
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -12,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,17 +36,21 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -90,9 +96,13 @@ import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroFileEntry
 import com.ferrofiles.app.core.FileCategory
 import com.ferrofiles.app.core.SmartAlbum
+import com.ferrofiles.app.tools.FileConvertEngine
+import com.ferrofiles.app.tools.MediaCompressEngine
 import com.ferrofiles.app.ui.components.FerroGlassCard
 import com.ferrofiles.app.ui.player.formatDurationMs
 import com.ferrofiles.app.ui.theme.LocalFerroTheme
+import com.ferrofiles.app.ui.tools.FileConvertDialog
+import com.ferrofiles.app.ui.tools.PhotoCompressDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -123,6 +133,7 @@ private val galleryVideoMetaDispatcher = Dispatchers.IO.limitedParallelism(2)
 @Composable
 fun GalleryScreen(
     onOpenMedia: (List<FerroFileEntry>, Int) -> Unit,
+    onOpenFerroDrop: (List<FerroFileEntry>) -> Unit = {},
     bottomContentPadding: Dp = 0.dp
 ) {
     val context = LocalContext.current
@@ -139,13 +150,19 @@ fun GalleryScreen(
     val selectedPaths = remember { mutableStateListOf<String>() }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showWhatsAppDialog by remember { mutableStateOf(false) }
+    var compressTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
+    var convertTargets by remember { mutableStateOf<List<FerroFileEntry>>(emptyList()) }
 
     var scrubberHeightPx by remember { mutableFloatStateOf(1f) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
-    BackHandler(enabled = selectedPaths.isNotEmpty()) {
-        selectedPaths.clear()
+    BackHandler(enabled = compressTargets.isNotEmpty() || convertTargets.isNotEmpty() || selectedPaths.isNotEmpty()) {
+        when {
+            compressTargets.isNotEmpty() -> compressTargets = emptyList()
+            convertTargets.isNotEmpty() -> convertTargets = emptyList()
+            else -> selectedPaths.clear()
+        }
     }
 
     LaunchedEffect(refreshTick) {
@@ -653,40 +670,70 @@ fun GalleryScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "${selectedPaths.size} selected",
+                                text = "${selectedPaths.size}",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f)
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(end = 6.dp)
                             )
-                            IconButton(onClick = {
-                                val allSet = selectedPaths.toHashSet()
-                                if (allSet.size >= mediaItems.size) {
-                                    selectedPaths.clear()
-                                } else {
-                                    mediaItems.forEach { if (it.path !in allSet) selectedPaths.add(it.path) }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = {
+                                    val allSet = selectedPaths.toHashSet()
+                                    if (allSet.size >= mediaItems.size) {
+                                        selectedPaths.clear()
+                                    } else {
+                                        mediaItems.forEach { if (it.path !in allSet) selectedPaths.add(it.path) }
+                                    }
+                                }) {
+                                    Icon(Icons.Default.SelectAll, contentDescription = "Select All")
                                 }
-                            }) {
-                                Icon(Icons.Default.SelectAll, contentDescription = "Select All")
-                            }
-                            IconButton(onClick = {
-                                FerroCoreBridge.shareFiles(context, selectedEntries)
-                            }) {
-                                Icon(Icons.Default.Share, contentDescription = "Share")
-                            }
-                            IconButton(onClick = {
-                                showWhatsAppDialog = true
-                            }) {
-                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send to WhatsApp")
-                            }
-                            IconButton(onClick = {
-                                showDeleteDialog = true
-                            }) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = "Delete",
-                                    tint = MaterialTheme.colorScheme.error
-                                )
+                                if (selectedEntries.isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        onOpenFerroDrop(selectedEntries)
+                                        selectedPaths.clear()
+                                    }) {
+                                        Icon(Icons.Default.WifiTethering, contentDescription = "Wi-Fi Drop")
+                                    }
+                                }
+                                if (selectedEntries.any { MediaCompressEngine.isCompressibleImage(it) }) {
+                                    IconButton(onClick = {
+                                        compressTargets = selectedEntries.filter { MediaCompressEngine.isCompressibleImage(it) }
+                                    }) {
+                                        Icon(Icons.Default.Compress, contentDescription = "Compress Foto")
+                                    }
+                                }
+                                if (FileConvertEngine.availableTargetsFor(selectedEntries).isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        convertTargets = selectedEntries
+                                    }) {
+                                        Icon(Icons.Default.SwapHoriz, contentDescription = "Convert File")
+                                    }
+                                }
+                                IconButton(onClick = {
+                                    FerroCoreBridge.shareFiles(context, selectedEntries)
+                                }) {
+                                    Icon(Icons.Default.Share, contentDescription = "Share")
+                                }
+                                IconButton(onClick = {
+                                    showWhatsAppDialog = true
+                                }) {
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send to WhatsApp")
+                                }
+                                IconButton(onClick = {
+                                    showDeleteDialog = true
+                                }) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Delete",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                             IconButton(onClick = { selectedPaths.clear() }) {
                                 Icon(Icons.Default.Close, contentDescription = "Clear selection")
@@ -792,6 +839,35 @@ fun GalleryScreen(
                         Text("Delete Forever")
                     }
                 }
+            }
+        )
+    }
+
+    if (compressTargets.isNotEmpty()) {
+        PhotoCompressDialog(
+            targets = compressTargets,
+            onDismiss = { compressTargets = emptyList() },
+            onCompleted = {
+                compressTargets = emptyList()
+                selectedPaths.clear()
+                refreshTick++
+            }
+        )
+    }
+
+    if (convertTargets.isNotEmpty()) {
+        val outDir = remember(convertTargets) {
+            File(convertTargets.firstOrNull()?.path.orEmpty()).parent
+                ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES).absolutePath
+        }
+        FileConvertDialog(
+            targets = convertTargets,
+            currentDir = outDir,
+            onDismiss = { convertTargets = emptyList() },
+            onCompleted = {
+                convertTargets = emptyList()
+                selectedPaths.clear()
+                refreshTick++
             }
         )
     }
