@@ -4,25 +4,34 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.net.HttpURLConnection
+import java.net.Inet4Address
 import java.net.URI
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ResolvedTransportKind(val label: String) {
     LAN("Wi-Fi / LAN"),
@@ -71,7 +80,8 @@ sealed class HotspotJoinResult {
     data class Connected(
         val ssid: String,
         val connectionFactory: (URL) -> HttpURLConnection,
-        val cleanupAction: () -> Unit
+        val cleanupAction: () -> Unit,
+        val gatewayIp: String? = null
     ) : HotspotJoinResult()
 
     data class ManualFallbackRequired(
@@ -131,7 +141,7 @@ fun planTransportOrder(
     val ssid = payload.hotspotSsid?.trim().orEmpty()
     val hotspotPass = payload.hotspotPassword
     val hotspotUrl = payload.hotspotUrl?.trim()?.trimEnd('/').orEmpty()
-    if (ssid.isNotEmpty() && hotspotPass != null && isHttpOrHttpsUrl(hotspotUrl)) {
+    if (ssid.isNotEmpty() && hotspotPass != null && (isHttpOrHttpsUrl(hotspotUrl) || hotspotUrl.isEmpty())) {
         steps.add(
             TransportPlanStep.DirectHotspotJoin(
                 ssid = ssid,
@@ -175,6 +185,58 @@ private fun isHttpOrHttpsUrl(url: String): Boolean {
     return lower.startsWith("http://") || lower.startsWith("https://")
 }
 
+internal fun isLoopbackUrl(url: String): Boolean {
+    val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase(Locale.US) ?: return false
+    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0"
+}
+
+/**
+ * Extracts the TCP port encoded in [url], or returns [defaultPort] if absent/invalid.
+ * Pure JVM-testable helper.
+ */
+fun extractUrlPort(url: String, defaultPort: Int = FerroDropServer.DEFAULT_PORT): Int {
+    val parsed = runCatching { URI(url.trim()).port }.getOrNull() ?: -1
+    return if (parsed in 1..65535) parsed else defaultPort
+}
+
+/**
+ * Builds ordered, distinct HTTP endpoint candidates for a joined Hotspot Luring peer.
+ * Prefers the live DHCP/route [gatewayIp] learned from [LinkProperties] first (bypassing stale or
+ * OS-randomized SoftAP IPs advertised by the sender), followed by any non-loopback [hotspotUrl],
+ * and common Android/Windows AP gateway fallbacks when [gatewayIp] is unavailable.
+ * Pure JVM-testable helper.
+ */
+fun buildHotspotCandidateUrls(
+    hotspotUrl: String?,
+    gatewayIp: String?,
+    fallbackPortUrls: List<String> = emptyList(),
+    defaultPort: Int = FerroDropServer.DEFAULT_PORT
+): List<String> {
+    val cleanHotspot = hotspotUrl?.trim()?.trimEnd('/').orEmpty()
+    val portSource = cleanHotspot.takeIf { it.isNotBlank() }
+        ?: fallbackPortUrls.firstOrNull { isHttpOrHttpsUrl(it) }
+        ?: ""
+    val port = if (portSource.isNotBlank()) extractUrlPort(portSource, defaultPort) else defaultPort
+
+    val candidates = mutableListOf<String>()
+    val cleanGw = gatewayIp?.trim()?.removePrefix("/")?.takeIf {
+        it.isNotEmpty() && it != "0.0.0.0" && it != "127.0.0.1" && it != "localhost"
+    }
+    if (cleanGw != null) {
+        candidates.add("http://$cleanGw:$port")
+    }
+    if (isHttpOrHttpsUrl(cleanHotspot) && !isLoopbackUrl(cleanHotspot)) {
+        candidates.add(cleanHotspot)
+    }
+    if (cleanGw == null) {
+        candidates.add("http://192.168.43.1:$port")
+        candidates.add("http://192.168.49.1:$port")
+        candidates.add("http://172.20.10.1:$port")
+    }
+    return candidates.distinct()
+}
+
 private fun isLikelyLanUrl(url: String): Boolean {
     val uri = runCatching { URI(url) }.getOrNull() ?: return false
     val host = uri.host?.lowercase(Locale.US) ?: return false
@@ -194,17 +256,54 @@ private fun isLikelyLanUrl(url: String): Boolean {
  */
 object SmartTransferOrchestrator {
 
-    private const val LAN_PING_TIMEOUT_MS = 400
-    private const val HOTSPOT_PING_TIMEOUT_MS = 900
-    private const val HOTSPOT_PING_ATTEMPTS = 3
-    private const val HOTSPOT_PING_RETRY_DELAY_MS = 250L
+    private const val TAG = "FerroDropOrch"
+    private const val LAN_PING_TIMEOUT_MS = 1_200
+    private const val HOTSPOT_PING_TIMEOUT_MS = 1_500
+    private const val HOTSPOT_PING_ATTEMPTS = 6
+    private const val HOTSPOT_PING_RETRY_DELAY_MS = 450L
+    private const val HOTSPOT_LINK_PROPS_GRACE_MS = 2_500L
     private const val TUNNEL_PING_TIMEOUT_MS = 8_000
+
+    private fun extractHotspotGatewayFromLinkProperties(lp: LinkProperties?): String? {
+        if (lp == null) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val dhcp = lp.dhcpServerAddress
+            if (dhcp is Inet4Address && !dhcp.isLoopbackAddress && !dhcp.isAnyLocalAddress) {
+                dhcp.hostAddress?.let { return it }
+            }
+        }
+        val defaultGw = lp.routes.firstOrNull { route ->
+            route.isDefaultRoute &&
+                route.gateway is Inet4Address &&
+                route.gateway?.isLoopbackAddress == false &&
+                route.gateway?.isAnyLocalAddress == false
+        }?.gateway?.hostAddress
+        if (!defaultGw.isNullOrBlank()) return defaultGw
+
+        val anyRouteGw = lp.routes.firstOrNull { route ->
+            val gw = route.gateway
+            gw is Inet4Address && !gw.isLoopbackAddress && !gw.isAnyLocalAddress
+        }?.gateway?.hostAddress
+        if (!anyRouteGw.isNullOrBlank()) return anyRouteGw
+
+        return lp.dnsServers
+            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress && !it.isAnyLocalAddress && it.isSiteLocalAddress }
+            ?.hostAddress
+    }
+
+    private fun hasProvisionedIpv4(lp: LinkProperties?): Boolean {
+        if (lp == null) return false
+        return lp.linkAddresses.any { linkAddr ->
+            val addr = linkAddr.address
+            addr is Inet4Address && !addr.isLoopbackAddress && !addr.isAnyLocalAddress
+        }
+    }
 
     suspend fun connectToHotspotNetwork(
         context: Context,
         ssid: String,
         password: String,
-        timeoutMs: Long = 15_000L
+        timeoutMs: Long = 18_000L
     ): HotspotJoinResult {
         val appCtx = context.applicationContext
         val cleanSsid = ssid.trim()
@@ -251,31 +350,69 @@ object SmartTransferOrchestrator {
 
         val outcomeDeferred = CompletableDeferred<HotspotJoinResult>()
         val unregistered = AtomicBoolean(false)
+        val availableNetwork = AtomicReference<Network?>(null)
+        val graceJob = AtomicReference<kotlinx.coroutines.Job?>(null)
         lateinit var networkCallback: ConnectivityManager.NetworkCallback
 
         val cleanup: () -> Unit = {
+            graceJob.getAndSet(null)?.cancel()
             if (unregistered.compareAndSet(false, true)) {
                 runCatching { cm.unregisterNetworkCallback(networkCallback) }
             }
         }
 
+        fun buildFactory(network: Network): (URL) -> HttpURLConnection = { url ->
+            val conn = network.openConnection(url)
+            conn as? HttpURLConnection
+                ?: throw IllegalStateException("Expected HttpURLConnection for $url")
+        }
+
+        fun completeConnectedIfReady(network: Network, lp: LinkProperties?, forceComplete: Boolean) {
+            val gatewayIp = extractHotspotGatewayFromLinkProperties(lp)
+            val l3Ready = hasProvisionedIpv4(lp) || !gatewayIp.isNullOrBlank()
+            if (!l3Ready && !forceComplete) return
+
+            runCatching {
+                Log.d(TAG, "Hotspot L3 ready ssid=$cleanSsid gatewayIp=$gatewayIp l3Ready=$l3Ready")
+            }
+            graceJob.getAndSet(null)?.cancel()
+            val won = outcomeDeferred.complete(
+                HotspotJoinResult.Connected(
+                    ssid = cleanSsid,
+                    connectionFactory = buildFactory(network),
+                    cleanupAction = cleanup,
+                    gatewayIp = gatewayIp
+                )
+            )
+            if (!won) {
+                cleanup()
+            }
+        }
+
         networkCallback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val factory: (URL) -> HttpURLConnection = { url ->
-                    val conn = network.openConnection(url)
-                    conn as? HttpURLConnection
-                        ?: throw IllegalStateException("Expected HttpURLConnection for $url")
+                availableNetwork.set(network)
+                val initialLp = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                completeConnectedIfReady(network, initialLp, forceComplete = false)
+                if (!outcomeDeferred.isCompleted && graceJob.get() == null) {
+                    val job = CoroutineScope(Dispatchers.IO).launch {
+                        delay(HOTSPOT_LINK_PROPS_GRACE_MS)
+                        if (!outcomeDeferred.isCompleted && availableNetwork.get() == network) {
+                            val latestLp = runCatching { cm.getLinkProperties(network) }.getOrNull()
+                            completeConnectedIfReady(network, latestLp, forceComplete = true)
+                        }
+                    }
+                    if (!graceJob.compareAndSet(null, job)) {
+                        job.cancel()
+                    }
                 }
-                val won = outcomeDeferred.complete(
-                    HotspotJoinResult.Connected(
-                        ssid = cleanSsid,
-                        connectionFactory = factory,
-                        cleanupAction = cleanup
-                    )
-                )
-                if (!won) {
-                    cleanup()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                if (availableNetwork.get() == null) {
+                    availableNetwork.set(network)
                 }
+                completeConnectedIfReady(network, linkProperties, forceComplete = false)
             }
 
             override fun onUnavailable() {
@@ -364,7 +501,7 @@ object SmartTransferOrchestrator {
             when (step) {
                 is TransportPlanStep.LanProbe -> {
                     onStep("Mencari perangkat di Wi-Fi / LAN yang sama...")
-                    val lanOutcome = probeLanCandidates(step.urls, effectivePin)
+                    val lanOutcome = probeLanCandidates(appCtx, step.urls, effectivePin)
                     if (lanOutcome != null) return lanOutcome
                 }
 
@@ -375,6 +512,7 @@ object SmartTransferOrchestrator {
                         ssid = step.ssid,
                         password = step.password,
                         hotspotUrl = step.url,
+                        fallbackPortUrls = payload.lanUrls,
                         effectivePin = effectivePin,
                         onStep = onStep
                     )) {
@@ -394,6 +532,7 @@ object SmartTransferOrchestrator {
                                 ssid = ble.ssid,
                                 password = ble.password,
                                 hotspotUrl = ble.url,
+                                fallbackPortUrls = payload.lanUrls,
                                 effectivePin = effectivePin,
                                 onStep = onStep
                             )) {
@@ -466,23 +605,79 @@ object SmartTransferOrchestrator {
         return SmartConnectOutcome.Error(summary)
     }
 
+    @Suppress("DEPRECATION")
+    private fun findNonDefaultWifiConnectionFactory(context: Context): ((URL) -> HttpURLConnection)? {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val activeCaps = cm.activeNetwork?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+            return null
+        }
+        val wifiNet = cm.allNetworks.firstOrNull { net ->
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
+            caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+        } ?: return null
+        return { url ->
+            val conn = wifiNet.openConnection(url)
+            conn as? HttpURLConnection
+                ?: throw IllegalStateException("Expected HttpURLConnection for $url")
+        }
+    }
+
     private suspend fun probeLanCandidates(
+        context: Context,
         urls: List<String>,
         effectivePin: String?
-    ): SmartConnectOutcome? = withContext(Dispatchers.IO) {
-        for (url in urls) {
-            val outcome = probeSingleEndpoint(
-                kind = ResolvedTransportKind.LAN,
-                baseUrl = url,
-                effectivePin = effectivePin,
-                hotspotSsid = null,
-                connectionFactory = null,
-                cleanupAction = null,
-                timeoutMs = LAN_PING_TIMEOUT_MS
-            )
-            if (outcome != null) return@withContext outcome
+    ): SmartConnectOutcome? {
+        val cleanUrls = urls.filter { isHttpOrHttpsUrl(it) && !isLoopbackUrl(it) }.distinct()
+            .ifEmpty { urls.filter { isHttpOrHttpsUrl(it) }.distinct() }
+        if (cleanUrls.isEmpty()) return null
+
+        val wifiFallbackFactory = runCatching { findNonDefaultWifiConnectionFactory(context) }.getOrNull()
+        val attempts = buildList<Pair<String, ((URL) -> HttpURLConnection)?>> {
+            for (u in cleanUrls) {
+                add(u to null)
+                if (wifiFallbackFactory != null) {
+                    add(u to wifiFallbackFactory)
+                }
+            }
         }
-        null
+        return probeEndpointBatch(
+            kind = ResolvedTransportKind.LAN,
+            targets = attempts,
+            effectivePin = effectivePin,
+            hotspotSsid = null,
+            cleanupAction = null,
+            timeoutMs = LAN_PING_TIMEOUT_MS
+        )
+    }
+
+    internal suspend fun probeEndpointBatch(
+        kind: ResolvedTransportKind,
+        targets: List<Pair<String, ((URL) -> HttpURLConnection)?>>,
+        effectivePin: String?,
+        hotspotSsid: String?,
+        cleanupAction: (() -> Unit)?,
+        timeoutMs: Int
+    ): SmartConnectOutcome? = coroutineScope {
+        if (targets.isEmpty()) return@coroutineScope null
+        val results = targets.map { (url, factory) ->
+            async(Dispatchers.IO) {
+                probeSingleEndpoint(
+                    kind = kind,
+                    baseUrl = url,
+                    effectivePin = effectivePin,
+                    hotspotSsid = hotspotSsid,
+                    connectionFactory = factory,
+                    cleanupAction = cleanupAction,
+                    timeoutMs = timeoutMs
+                )
+            }
+        }.awaitAll().filterNotNull()
+
+        results.firstOrNull { it is SmartConnectOutcome.Connected }
+            ?: results.firstOrNull()
     }
 
     private suspend fun probeSingleEndpoint(
@@ -538,21 +733,26 @@ object SmartTransferOrchestrator {
         ssid: String,
         password: String,
         hotspotUrl: String,
+        fallbackPortUrls: List<String> = emptyList(),
         effectivePin: String?,
         onStep: (String) -> Unit
     ): HotspotConnectInternal {
         val cleanUrl = hotspotUrl.trim().trimEnd('/')
         when (val join = connectToHotspotNetwork(context, ssid, password)) {
             is HotspotJoinResult.Connected -> {
+                val candidates = buildHotspotCandidateUrls(
+                    hotspotUrl = cleanUrl,
+                    gatewayIp = join.gatewayIp,
+                    fallbackPortUrls = fallbackPortUrls
+                )
                 onStep("Memverifikasi server FerroDrop di Hotspot $ssid...")
                 try {
                     repeat(HOTSPOT_PING_ATTEMPTS) { attempt ->
-                        val verified = probeSingleEndpoint(
+                        val verified = probeEndpointBatch(
                             kind = ResolvedTransportKind.HOTSPOT_LURING,
-                            baseUrl = cleanUrl,
+                            targets = candidates.map { it to join.connectionFactory },
                             effectivePin = effectivePin,
                             hotspotSsid = join.ssid,
-                            connectionFactory = join.connectionFactory,
                             cleanupAction = join.cleanupAction,
                             timeoutMs = HOTSPOT_PING_TIMEOUT_MS
                         )
@@ -564,7 +764,8 @@ object SmartTransferOrchestrator {
                         }
                     }
                     join.cleanupAction()
-                    return HotspotConnectInternal.Failed("Server FerroDrop tidak merespons di $cleanUrl.")
+                    val tried = candidates.joinToString(", ").ifBlank { cleanUrl }
+                    return HotspotConnectInternal.Failed("Server FerroDrop tidak merespons di $tried.")
                 } catch (ce: CancellationException) {
                     withContext(NonCancellable) { join.cleanupAction() }
                     throw ce

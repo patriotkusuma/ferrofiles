@@ -17,6 +17,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -51,12 +52,14 @@ import com.ferrofiles.app.share.SmartDropParseResult
 import com.ferrofiles.app.share.SmartDropPayload
 import com.ferrofiles.app.share.SmartTransferOrchestrator
 import com.ferrofiles.app.share.TunnelListener
+import com.ferrofiles.app.share.buildHotspotCandidateUrls
 import com.ferrofiles.app.share.decodeSmartDropQr
 import com.ferrofiles.app.share.detectLanIpv4Addresses
 import com.ferrofiles.app.share.encodeSmartDropQr
 import com.ferrofiles.app.share.generateSmartSessionId
 import com.ferrofiles.app.share.inferCategoryLabel
 import com.ferrofiles.app.share.inferMimeType
+import com.ferrofiles.app.share.isHotspotCandidateAddress
 import com.ferrofiles.app.share.payloadFromWebUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -1050,6 +1053,10 @@ class FerroDropService : Service() {
                     return@launch
                 }
 
+                val preHotspotIps = detectLanIpv4Addresses(preferHotspot = false)
+                    .map { it.ipAddress }
+                    .toHashSet()
+
                 hotspotManager.startHotspot(
                     context = appCtx,
                     listener = object : OfflineHotspotManager.HotspotListener {
@@ -1063,24 +1070,40 @@ class FerroDropService : Service() {
                                     hotspotError = null
                                 ).withSyncedSmartQr()
                             }
-                            refreshServerUrls(preferHotspot = true)
                             hotspotIpRefreshJob?.cancel()
                             hotspotIpRefreshJob = companionScope.launch {
-                                repeat(10) {
+                                repeat(30) {
                                     if (!_state.value.isHotspotRunning) return@launch
-                                    val foundHotspotIp = detectLanIpv4Addresses(preferHotspot = true)
-                                        .any { it.priority < 0 }
-                                    if (foundHotspotIp) {
+                                    val addrs = detectLanIpv4Addresses(preferHotspot = true)
+                                    val hotspotAddr = addrs.firstOrNull { addr ->
+                                        addr.priority < 0 ||
+                                            isHotspotCandidateAddress(
+                                                addr.interfaceName,
+                                                addr.ipAddress,
+                                                addr.isSiteLocal
+                                            ) ||
+                                            addr.ipAddress !in preHotspotIps
+                                    }
+                                    if (hotspotAddr != null) {
                                         refreshServerUrls(preferHotspot = true)
-                                        val resolvedUrl = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                                        val primary = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                                        val resolvedUrl = if (primary.contains(hotspotAddr.ipAddress)) {
+                                            primary
+                                        } else {
+                                            "http://${hotspotAddr.ipAddress}:$port"
+                                        }
+                                        Log.d("FerroDrop", "Hotspot AP ready ssid=${credentials.ssid} iface=${hotspotAddr.interfaceName} url=$resolvedUrl")
                                         onStartedReady?.invoke(credentials, resolvedUrl)
                                         return@launch
                                     }
-                                    delay(180)
+                                    delay(200)
                                 }
                                 if (_state.value.isHotspotRunning) {
                                     refreshServerUrls(preferHotspot = true)
-                                    val fallbackUrl = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
+                                    val fallbackUrl = activeServer?.primaryLanUrl(preferHotspot = true)
+                                        ?.takeUnless { isLoopbackServerUrl(it) }
+                                        .orEmpty()
+                                    Log.w("FerroDrop", "Hotspot AP IP wait elapsed; fallbackUrl=$fallbackUrl")
                                     onStartedReady?.invoke(credentials, fallbackUrl)
                                 } else {
                                     onFailure?.invoke("Hotspot Luring berhenti sebelum siap.")
@@ -1553,13 +1576,20 @@ class FerroDropService : Service() {
                         if (port == null || port <= 0) {
                             return BleHotspotResponse.Error("Server lokal FerroDrop belum siap.")
                         }
-                        refreshServerUrls(preferHotspot = true)
-                        val url = activeServer?.primaryLanUrl(preferHotspot = true).orEmpty()
-                        return if (url.isNotBlank()) {
-                            BleHotspotResponse.Hotspot(existingCreds.ssid, existingCreds.passphrase, url)
-                        } else {
-                            BleHotspotResponse.Error("URL Hotspot belum tersedia.")
+                        runBlocking {
+                            repeat(15) {
+                                val hasHotspotAddr = detectLanIpv4Addresses(preferHotspot = true)
+                                    .any { it.priority < 0 }
+                                if (hasHotspotAddr || !hotspotManager.isHotspotActive()) return@repeat
+                                delay(200)
+                            }
                         }
+                        refreshServerUrls(preferHotspot = true)
+                        val url = activeServer?.primaryLanUrl(preferHotspot = true)
+                            ?.takeUnless { isLoopbackServerUrl(it) }
+                            .orEmpty()
+                        Log.d("FerroDrop", "BLE REQ_HOTSPOT active ssid=${existingCreds.ssid} url=$url")
+                        return BleHotspotResponse.Hotspot(existingCreds.ssid, existingCreds.passphrase, url)
                     }
 
                     val latch = CountDownLatch(1)
@@ -1567,17 +1597,14 @@ class FerroDropService : Service() {
                     startOfflineHotspotInternal(
                         context = appCtx,
                         onStartedReady = { creds, url ->
-                            if (url.isNotBlank()) {
-                                replyRef.compareAndSet(
-                                    null,
-                                    BleHotspotResponse.Hotspot(creds.ssid, creds.passphrase, url)
+                            replyRef.compareAndSet(
+                                null,
+                                BleHotspotResponse.Hotspot(
+                                    creds.ssid,
+                                    creds.passphrase,
+                                    url.takeUnless { isLoopbackServerUrl(it) }.orEmpty()
                                 )
-                            } else {
-                                replyRef.compareAndSet(
-                                    null,
-                                    BleHotspotResponse.Error("URL Hotspot Luring belum siap.")
-                                )
-                            }
+                            )
                             latch.countDown()
                         },
                         onFailure = { message ->
@@ -1585,7 +1612,7 @@ class FerroDropService : Service() {
                             latch.countDown()
                         }
                     )
-                    val completed = runCatching { latch.await(9, TimeUnit.SECONDS) }.getOrDefault(false)
+                    val completed = runCatching { latch.await(12, TimeUnit.SECONDS) }.getOrDefault(false)
                     return if (completed) {
                         replyRef.get() ?: BleHotspotResponse.Error("Gagal menyiapkan Hotspot Luring.")
                     } else {
@@ -1657,15 +1684,30 @@ class FerroDropService : Service() {
             return isWifi to hasInternet
         }
 
+        private fun isLoopbackServerUrl(raw: String): Boolean {
+            val lower = raw.trim().lowercase(Locale.US)
+            return lower.contains("://127.0.0.1") ||
+                lower.contains("://localhost") ||
+                lower.contains("://0.0.0.0") ||
+                lower.contains("://[::1]")
+        }
+
         private fun FerroDropState.withSyncedSmartQr(): FerroDropState {
             if (!smartAutoEnabled || smartSessionId.isBlank()) {
                 return if (smartQrString.isEmpty()) this else copy(smartQrString = "")
             }
             val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
-            val allUrls = (listOf(url) + alternateUrls).filter { it.isNotBlank() }.distinct()
+            val allUrls = (listOf(url) + alternateUrls)
+                .map { it.trim().trimEnd('/') }
+                .filter { it.isNotBlank() && !isLoopbackServerUrl(it) }
+                .distinct()
             val hotspotReady = isHotspotRunning && hotspotSsid.isNotBlank()
-            val hotspotEndpoint = if (hotspotReady) url.takeIf { it.isNotBlank() } else null
-            val lanUrls = if (hotspotEndpoint != null) {
+            val hotspotEndpoint = if (hotspotReady) {
+                url.trim().trimEnd('/').takeIf { it.isNotBlank() && !isLoopbackServerUrl(it) }
+            } else {
+                null
+            }
+            val lanUrls = if (hotspotEndpoint != null && allUrls.size > 1) {
                 allUrls.filterNot { it == hotspotEndpoint }
             } else {
                 allUrls
@@ -2177,10 +2219,12 @@ class FerroDropService : Service() {
                         payload = payload,
                         pinOverride = pinOverride
                     ) { step ->
+                        Log.d("FerroDrop", "SmartConnect step: $step")
                         if (gen == smartConnectGeneration.get()) {
                             _state.update { it.copy(smartConnectStep = step) }
                         }
                     }
+                    Log.d("FerroDrop", "SmartConnect outcome=${outcome::class.simpleName} peer=${payload.deviceName}")
 
                     if (gen != smartConnectGeneration.get()) {
                         when (outcome) {
@@ -2363,27 +2407,29 @@ class FerroDropService : Service() {
                             join.cleanupAction()
                             return@launch
                         }
-                        val candidateUrls = listOf(
-                            "http://192.168.49.1:${FerroDropServer.DEFAULT_PORT}",
-                            "http://192.168.43.1:${FerroDropServer.DEFAULT_PORT}",
-                            "http://192.168.137.1:${FerroDropServer.DEFAULT_PORT}"
+                        val candidateUrls = buildHotspotCandidateUrls(
+                            hotspotUrl = null,
+                            gatewayIp = join.gatewayIp
                         )
                         var matchedUrl: String? = null
                         var requiresPin = false
-                        for (candidate in candidateUrls) {
-                            when (FerroDropClient.probeManifestHead(candidate, null, join.connectionFactory, 700)) {
-                                FerroDropClient.HeadProbeResult.Authorized -> {
-                                    matchedUrl = candidate
-                                    requiresPin = false
-                                    break
+                        probeLoop@ for (attempt in 0 until 4) {
+                            for (candidate in candidateUrls) {
+                                when (FerroDropClient.probeManifestHead(candidate, null, join.connectionFactory, 1_200)) {
+                                    FerroDropClient.HeadProbeResult.Authorized -> {
+                                        matchedUrl = candidate
+                                        requiresPin = false
+                                        break@probeLoop
+                                    }
+                                    FerroDropClient.HeadProbeResult.PinRequired -> {
+                                        matchedUrl = candidate
+                                        requiresPin = true
+                                        break@probeLoop
+                                    }
+                                    is FerroDropClient.HeadProbeResult.Unreachable -> Unit
                                 }
-                                FerroDropClient.HeadProbeResult.PinRequired -> {
-                                    matchedUrl = candidate
-                                    requiresPin = true
-                                    break
-                                }
-                                is FerroDropClient.HeadProbeResult.Unreachable -> Unit
                             }
+                            if (attempt < 3) delay(400)
                         }
                         if (gen != smartConnectGeneration.get()) {
                             join.cleanupAction()

@@ -1925,10 +1925,7 @@ private fun computeLanPriority(
     val basePriority = when {
         preferHotspot && (isHotspotIface || isGatewayIp) -> -1
         nameLower.startsWith("wlan") -> 0
-        nameLower.startsWith("ap") ||
-            nameLower.startsWith("swlan") ||
-            nameLower.startsWith("softap") ||
-            nameLower.startsWith("p2p") -> 1
+        isHotspotIface -> 1
         nameLower.startsWith("rndis") || nameLower.startsWith("usb") -> 2
         nameLower.startsWith("eth") || nameLower.startsWith("en") -> 3
         else -> fallbackOtherPriority.coerceAtLeast(4)
@@ -1936,13 +1933,34 @@ private fun computeLanPriority(
     return if (isSiteLocal) basePriority else basePriority + 10
 }
 
-private fun isHotspotInterfaceName(nameLower: String): Boolean =
-    nameLower.startsWith("ap") ||
+/**
+ * Checks whether [interfaceName] or [ipAddress] looks like an Android SoftAP / Hotspot interface.
+ * Pure JVM-testable helper shared by server discovery and service IP readiness loops.
+ */
+fun isHotspotCandidateAddress(
+    interfaceName: String,
+    ipAddress: String,
+    isSiteLocal: Boolean = true
+): Boolean = isHotspotInterfaceName(interfaceName.lowercase(Locale.US)) ||
+    isHotspotGatewayIpv4(ipAddress, isSiteLocal)
+
+private fun isHotspotInterfaceName(nameLower: String): Boolean {
+    if (nameLower.startsWith("ap") ||
         nameLower.startsWith("swlan") ||
         nameLower.startsWith("softap") ||
         nameLower.startsWith("p2p") ||
-        nameLower.startsWith("wlan1") ||
-        nameLower.startsWith("wlan2")
+        nameLower.startsWith("wlan_ap") ||
+        nameLower.startsWith("wifi-ap") ||
+        nameLower.startsWith("tether")
+    ) {
+        return true
+    }
+    if (nameLower.startsWith("wlan") && nameLower.length > 4) {
+        val index = nameLower.substring(4).toIntOrNull()
+        if (index != null && index >= 1) return true
+    }
+    return false
+}
 
 private fun isHotspotGatewayIpv4(ipAddress: String, isSiteLocal: Boolean): Boolean =
     ipAddress.endsWith(".1") && (ipAddress.startsWith("192.168.") || isSiteLocal)

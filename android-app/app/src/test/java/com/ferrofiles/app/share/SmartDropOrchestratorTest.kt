@@ -1,5 +1,6 @@
 package com.ferrofiles.app.share
 
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -380,5 +381,91 @@ class SmartDropOrchestratorTest {
         conn.close()
         conn.close()
         assertEquals(1, cleanups.get())
+    }
+
+    @Test
+    fun hotspotCandidatesAndTransportFixes_handleDynamicGatewayInterfacesAndDeadFirstUrl() {
+        // 1. Live DHCP gatewayIp (e.g. Samsung/Xiaomi AndroidShare random subnet) beats stale hotspotUrl & drops loopback
+        assertEquals(
+            listOf("http://10.122.9.160:9123", "http://192.168.0.178:9123"),
+            buildHotspotCandidateUrls(
+                hotspotUrl = "http://192.168.0.178:9123",
+                gatewayIp = "10.122.9.160"
+            )
+        )
+        assertEquals(
+            listOf("http://172.20.114.40:8765"),
+            buildHotspotCandidateUrls(
+                hotspotUrl = "http://127.0.0.1:8765",
+                gatewayIp = "172.20.114.40"
+            )
+        )
+        // Missing gatewayIp adds common Android/OEM AP fallback gateways using port from lanUrls
+        assertEquals(
+            listOf(
+                "http://192.168.43.1:9900",
+                "http://192.168.49.1:9900",
+                "http://172.20.10.1:9900"
+            ),
+            buildHotspotCandidateUrls(
+                hotspotUrl = "",
+                gatewayIp = null,
+                fallbackPortUrls = listOf("http://192.168.0.10:9900")
+            )
+        )
+
+        // 2. DirectHotspotJoin still plans cleanly even when hotspotUrl hasn't resolved yet
+        val earlyHotspotPayload = SmartDropPayload(
+            sessionId = "deadbeef",
+            deviceName = "Samsung",
+            hotspotSsid = "AndroidShare_9347",
+            hotspotPassword = "pass",
+            hotspotUrl = ""
+        )
+        val earlyPlan = planTransportOrder(earlyHotspotPayload, bleReady = true)
+        assertEquals(
+            listOf(TransportPlanStep.DirectHotspotJoin("AndroidShare_9347", "pass", "")),
+            earlyPlan
+        )
+
+        // 3. Hotspot interface matcher covers real OEM names (Xiaomi wlan1, Samsung swlan0, ap_br)
+        assertTrue(isHotspotCandidateAddress("wlan1", "172.20.114.40"))
+        assertTrue(isHotspotCandidateAddress("ap_br_wlan2", "192.168.43.1"))
+        assertTrue(isHotspotCandidateAddress("swlan0", "10.122.9.160"))
+        assertFalse(isHotspotCandidateAddress("wlan0", "192.168.0.178"))
+        assertTrue(isHotspotCandidateAddress("eth0", "192.168.43.1", isSiteLocal = true))
+
+        // 4. BLE GATT retry heuristic retries transient 133/drops, not deterministic errors
+        assertTrue(BleProximityManager.shouldRetryBleGatt("Koneksi BLE GATT terputus (status 133)."))
+        assertTrue(BleProximityManager.shouldRetryBleGatt("Discovery layanan BLE gagal (status 8)."))
+        assertFalse(BleProximityManager.shouldRetryBleGatt("Sesi Smart Share sudah berhenti."))
+
+        // 5. Concurrent batch probe succeeds even when first candidate URL points to an unreachable closed port
+        val closedPort = ServerSocket(0).use { it.localPort }
+        val server = FerroDropServer(
+            dropDirectory = dropDir,
+            deviceName = "BatchPeer",
+            preferredPort = 0,
+            initialPinEnabled = false
+        )
+        activeServer = server
+        val livePort = server.start()
+        val liveUrl = "http://127.0.0.1:$livePort"
+        val outcome = runBlocking {
+            SmartTransferOrchestrator.probeEndpointBatch(
+                kind = ResolvedTransportKind.HOTSPOT_LURING,
+                targets = listOf(
+                    "http://127.0.0.1:$closedPort" to null,
+                    liveUrl to null
+                ),
+                effectivePin = null,
+                hotspotSsid = "AndroidShare_9347",
+                cleanupAction = null,
+                timeoutMs = 1_500
+            )
+        }
+        assertTrue("Expected Connected outcome when dead URL + live URL probed concurrently", outcome is SmartConnectOutcome.Connected)
+        assertEquals(liveUrl, (outcome as SmartConnectOutcome.Connected).connection.baseUrl)
+        outcome.connection.close()
     }
 }

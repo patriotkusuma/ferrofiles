@@ -719,6 +719,19 @@ class BleProximityManager {
         fun decodeBleReply(raw: String): BleReply =
             com.ferrofiles.app.share.decodeBleReply(raw)
 
+        /**
+         * Returns `true` for transient Android BLE GATT failures (such as GATT_ERROR 133 or
+         * early link drops before hotspot credentials arrived) that merit one immediate retry.
+         */
+        @JvmStatic
+        fun shouldRetryBleGatt(reason: String): Boolean {
+            val lower = reason.lowercase()
+            return lower.contains("status 133") ||
+                lower.contains("terputus") ||
+                lower.contains("discovery") ||
+                lower.contains("gagal mengirim")
+        }
+
         fun requiredSenderBlePermissions(): Array<String> =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 arrayOf(
@@ -775,8 +788,8 @@ class BleProximityManager {
         suspend fun probeNearbyAndRequestHotspot(
             context: Context,
             sessionId: String,
-            scanTimeoutMs: Long = 2600L,
-            gattTimeoutMs: Long = 10_000L
+            scanTimeoutMs: Long = 3_500L,
+            gattTimeoutMs: Long = 18_000L
         ): BleProximityResult {
             val appCtx = context.applicationContext
             val cleanSid = sessionId.trim()
@@ -793,15 +806,26 @@ class BleProximityManager {
             val scanner = runCatching { adapter.bluetoothLeScanner }.getOrNull()
                 ?: return BleProximityResult.BluetoothUnavailable("Pemindai BLE tidak tersedia.")
 
-            val match = scanForSessionBeacon(scanner, cleanSid, scanTimeoutMs.coerceAtLeast(500L))
+            val match = scanForSessionBeacon(scanner, cleanSid, scanTimeoutMs.coerceAtLeast(800L))
                 ?: return BleProximityResult.NotNearby
 
-            return queryHotspotOverGatt(
+            val perAttemptTimeout = gattTimeoutMs.coerceAtLeast(3_000L)
+            val first = queryHotspotOverGatt(
                 context = appCtx,
                 match = match,
                 sessionId = cleanSid,
-                gattTimeoutMs = gattTimeoutMs.coerceAtLeast(2000L)
+                gattTimeoutMs = perAttemptTimeout
             )
+            if (first is BleProximityResult.NearbyButHotspotFailed && shouldRetryBleGatt(first.reason)) {
+                delay(350L)
+                return queryHotspotOverGatt(
+                    context = appCtx,
+                    match = match,
+                    sessionId = cleanSid,
+                    gattTimeoutMs = perAttemptTimeout
+                )
+            }
+            return first
         }
 
         @SuppressLint("MissingPermission")
@@ -895,7 +919,7 @@ class BleProximityManager {
                 if (bytes == null || bytes.isEmpty() || !commandAttempted.get()) return
                 when (val reply = decodeBleReply(bytes)) {
                     is BleReply.Hotspot -> {
-                        if (reply.ssid.isNotBlank() && reply.url.isNotBlank()) {
+                        if (reply.ssid.isNotBlank()) {
                             resultDeferred.complete(
                                 BleProximityResult.NearbyHotspot(
                                     ssid = reply.ssid,
@@ -965,12 +989,14 @@ class BleProximityManager {
                             }
                         }
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyButHotspotFailed(
-                                reason = "Koneksi BLE GATT terputus (status $status).",
-                                rssi = match.rssi
+                        if (!resultDeferred.isCompleted) {
+                            resultDeferred.complete(
+                                BleProximityResult.NearbyButHotspotFailed(
+                                    reason = "Koneksi BLE GATT terputus (status $status).",
+                                    rssi = match.rssi
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
@@ -1117,6 +1143,15 @@ class BleProximityManager {
 
                 withTimeoutOrNull(gattTimeoutMs) {
                     coroutineScope {
+                        val mtuWatchdog = launch(Dispatchers.IO) {
+                            delay(1_200L)
+                            if (!resultDeferred.isCompleted &&
+                                controlCharRef.get() == null &&
+                                discoveryStarted.compareAndSet(false, true)
+                            ) {
+                                runCatching { gatt.discoverServices() }
+                            }
+                        }
                         val poller = launch(Dispatchers.IO) {
                             while (isActive && !resultDeferred.isCompleted) {
                                 if (commandAcked.get()) {
@@ -1138,6 +1173,7 @@ class BleProximityManager {
                         try {
                             resultDeferred.await()
                         } finally {
+                            mtuWatchdog.cancel()
                             poller.cancel()
                         }
                     }
