@@ -13,7 +13,26 @@
 
 ## Ringkasan / Overview
 
-**FerroFiles** mengatasi lambatnya file manager, galeri bawaan, dan system file picker Android pada perangkat dengan **50.000 hingga 500.000+ file** (foto resolusi tinggi, video, backup WhatsApp, serta arsip multi-volume). Traversal, indexing FTS5, deduplikasi 2 tahap BLAKE3, kompresi/ekstraksi arsip Pure-Rust, dan enkripsi vault dieksekusi di library native `libferrofiles_core.so`, sementara antarmuka dibangun dengan **Kotlin + Jetpack Compose + Media3 + Coil 3**.
+**FerroFiles** mengatasi lambatnya file manager, galeri bawaan, dan system file picker Android pada perangkat dengan **50.000 hingga 500.000+ file** (foto resolusi tinggi, video, backup media, serta arsip multi-volume). Traversal, indexing FTS5, deduplikasi 2 tahap BLAKE3, kompresi/ekstraksi arsip Pure-Rust, dan enkripsi vault dieksekusi di library native `libferrofiles_core.so`, sementara antarmuka dibangun dengan **Kotlin + Jetpack Compose + Media3 + Coil 3**.
+
+---
+
+## Video Showcase UI
+
+<div align="center">
+
+<video src="https://github.com/patriotkusuma/ferrofiles/raw/main/assets/ferrofiles-showcase.mp4" controls="controls" muted="muted" playsinline="playsinline" width="360">
+  <a href="assets/ferrofiles-showcase.mp4">Tonton Video Showcase UI FerroFiles (MP4, 1080×1920, 50s)</a>
+</video>
+
+<br/>
+
+**[Tonton / Buka Video Showcase (`assets/ferrofiles-showcase.mp4`)](assets/ferrofiles-showcase.mp4)** · **[Unduh Video & APK di GitHub Release `v0.2.0`](https://github.com/patriotkusuma/ferrofiles/releases/tag/v0.2.0)**
+
+</div>
+
+- **Durasi & Resolusi:** 50 detik • `1080×1920` @ 30 fps (`H.264` + `AAC`, Remotion Showcase + voiceover Bahasa Indonesia).
+- **Isi Showcase:** Glassmorphic Explorer dual-pane, Zero-Lag Gallery & Media3 Player pinch-to-zoom, Built-in PDF/Docs Viewer, Cleaner BLAKE3 Duplicate + Media Compress + File Convert, Storage Donut Chart, serta **FerroDrop Smart Auto Transfer**.
 
 ---
 
@@ -27,15 +46,20 @@
   - Timeline kronologis dengan header tanggal, **Fast Date Scrubber**, dan **Pinch-to-Zoom** kerapatan grid (`3x` / `4x` / `5x`).
   - **Smart Albums** (*Camera*, *WhatsApp Images*, *WhatsApp Video*, *Screenshots*, *Downloads*) melalui query indeks SQLite v2 (`idx_files_gallery`) dengan fallback cepat `MediaStore`.
   - Pipeline **Coil 3 `SingletonImageLoader`** (`25%` memory cache, `512 MB` disk cache, `VideoFrameDecoder`, hardware downsampling tanpa *recomposition storm*) serta long-press **Multi-Select** (*Share*, *Send to WhatsApp*, *Trash / Delete Forever*).
-- **Built-in Media3 Player & Document Previewer:**
-  - `HorizontalPager` unified viewer untuk foto, video, dan audio.
-  - Kontrol video lengkap: gestur swipe **Brightness** (kiri) & **Volume** (kanan), **Lock Screen**, kecepatan putar (`0.5x–2.0x`), **Picture-in-Picture (PiP)**, subtitle eksternal (`.srt` / `.vtt`), serta tombol **Share** & **WhatsApp**.
-  - **Built-in Document Previewer:** Rendering PDF via `android.graphics.pdf.PdfRenderer` dan viewer/editor cepat untuk `.txt`, `.md`, `.json`, `.xml`, `.csv`, `.log`.
+- **Built-in Media3 Player, Pinch-to-Zoom & Document Previewer:**
+  - `HorizontalPager` unified viewer dengan **Pinch-to-Zoom** (foto) serta kontrol video lengkap: gestur swipe **Brightness** (kiri) & **Volume** (kanan), **Lock Screen**, kecepatan putar (`0.5x–2.0x`), **Picture-in-Picture (PiP)**, subtitle eksternal (`.srt` / `.vtt`), serta tombol **Share**.
+  - **Built-in Document Previewer:** Rendering PDF multi-halaman via `android.graphics.pdf.PdfRenderer` dan viewer/editor cepat untuk `.txt`, `.md`, `.json`, `.xml`, `.csv`, `.log`.
+- **File Convert & Media Compress:**
+  - Konversi format batch (gambar `JPG`/`PNG`/`WEBP`, gabung gambar ke **PDF**, maupun ekstrak halaman **PDF** ke gambar) serta kompresi foto/video berbasis `MediaCodec` + JPEG/WebP scaling hemat ruang.
 - **Cleaner & 2-Stage BLAKE3 Duplicate Detector:**
   - Tab **Large Files (`> 50 MB`)**, **Duplicates** (2-stage *size `HAVING COUNT(*) > 1` + partial/full BLAKE3* dengan preset `>= 100 KB Fast` / `>= 1 KB Deep` dan tombol *Keep Newest / Keep Oldest*), dan **Junk & Empty Folders** (`.tmp`, `.log`, `.bak`).
   - Dilengkapi **multi-select checkbox**, **thumbnail preview**, **buka/preview file langsung**, **Share**, **Move to Trash**, **Delete Forever**, dan pruning indeks SQLite instan (`removePathsFromIndex`).
 - **Animated Storage Dashboard:**
   - Dukungan **multi-volume** (*Internal Storage*, *MicroSD*, *USB OTG*) dengan *animated fluid wave gauge* dan *multi-segment donut chart* per kategori file.
+- **FerroDrop Cross-Platform Transfer (LAN, Hotspot Luring, BLE & Internet Tunnel):**
+  - **Smart Auto Transfer:** Pilih jalur tercepat secara otomatis antara **Wi-Fi / LAN**, **BLE Proximity + `LocalOnlyHotspot` AP** (`WifiNetworkSpecifier` dengan deteksi gateway dinamis `LinkProperties`), hingga **Internet SSH Reverse Tunnel** (Pinggy HTTPS / Custom SSH VPS).
+  - **Pengguna Sekitar & Konfirmasi 2 Arah:** Deteksi otomatis perangkat di Wi-Fi LAN (`_ferrodrop._tcp.`) maupun Bluetooth sekitar; ketuk **Hubungkan** akan memunculkan dialog **Terima & Hubungkan / Tolak** di HP tujuan.
+  - **Saling Kirim Dua Arah + Thumbnail & Preview:** Kedua perangkat bisa saling mengirim file tanpa membalik peran server (`POST /api/v1/session/sync`), lengkap dengan thumbnail (`/api/v1/thumbnail/<id>`) dan tap-to-preview sebelum menyimpan ke `Downloads/FerroFiles Drop`.
 - **Private Vault & Biometric Lock:**
   - Enkripsi lokal **XChaCha20-Poly1305** di Rust dengan proteksi kunci master **Android Keystore (`AES/GCM/NoPadding`)** dan **BiometricPrompt** (serta opsi *Biometric App Lock*).
 - **Remote & Cloud Storage (Modular):**
@@ -66,7 +90,8 @@ ferrofiles/
 ├── android-app/        # Kotlin + Jetpack Compose Material 3 Android App
 │   ├── app/src/main/jniLibs/arm64-v8a/libferrofiles_core.so
 │   └── ...
-├── assets/             # App icon SVG/PNG & brand logo
+├── promo-video/        # Proyek Remotion 1080x1920 UI Showcase + Afri VO
+├── assets/             # App icon SVG/PNG, brand logo & ferrofiles-showcase.mp4
 └── docs/PRD.md         # Product Requirements Document lengkap
 ```
 
@@ -126,6 +151,16 @@ cd android-app
 APK hasil build berada di:
 - `android-app/app/build/outputs/apk/full/release/app-full-release.apk`
 - `android-app/app/build/outputs/apk/play/release/app-play-release.apk`
+
+---
+
+## Unduh Rilis / Download Releases
+
+APK siap pasang (`v0.2.0` Release APK + Video Showcase) tersedia di halaman **[GitHub Releases](https://github.com/patriotkusuma/ferrofiles/releases/latest)**:
+
+- **`FerroFiles-v0.2.0-full-arm64-v8a-release.apk`** — Varian Full (`MANAGE_EXTERNAL_STORAGE`) untuk sideloading.
+- **`FerroFiles-v0.2.0-play-arm64-v8a-release.apk`** — Varian Scoped Storage (Google Play compatible).
+- **`FerroFiles-v0.2.0-showcase.mp4`** — Video demo UI & fitur (`1080×1920`, 50 detik).
 
 ---
 
