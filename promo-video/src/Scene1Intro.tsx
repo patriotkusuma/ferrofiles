@@ -248,7 +248,7 @@ export const Scene1Intro: React.FC = () => {
             letterSpacing: '0.06em',
           }}
         >
-          v0.1.0 • NATIVE ARM64 JNI ENGINE
+          v0.2 • NATIVE ARM64 JNI ENGINE
         </div>
       </div>
     </SceneEnvelope>

@@ -135,3 +135,45 @@ export const CheckCircleIcon: React.FC<IconProps> = ({size = 18, color = 'curren
     <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm-1.2 14.3-3.8-3.8 1.4-1.4 2.4 2.4 5.4-5.4 1.4 1.4-6.8 6.8Z" />
   </svg>
 );
+
+export const CompressIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <path
+      d="M4 9h16M4 15h16M12 3v4m0 0-2.5-2.5M12 7l2.5-2.5M12 21v-4m0 0-2.5 2.5M12 17l2.5 2.5"
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const ConvertIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <path
+      d="M7 7h11l-3-3m3 3-3 3M17 17H6l3 3m-3-3 3-3"
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const WifiDropIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <circle cx="12" cy="14" r="2.1" fill={color} />
+    <path
+      d="M8.5 17.5a5 5 0 0 1 0-7m7 0a5 5 0 0 1 0 7M5.5 20a9.2 9.2 0 0 1 0-12m13 0a9.2 9.2 0 0 1 0 12"
+      stroke={color}
+      strokeWidth={2}
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+export const ShieldCheckIcon: React.FC<IconProps> = ({size = 18, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
+    <path d="M12 2 4 5.5v6.1c0 5.1 3.4 9.8 8 10.9 4.6-1.1 8-5.8 8-10.9V5.5L12 2Zm-1.1 13.6-3.4-3.4 1.4-1.4 2 2 4.6-4.6 1.4 1.4-6 6Z" />
+  </svg>
+);

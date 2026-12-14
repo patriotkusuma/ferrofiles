@@ -7,6 +7,7 @@ import {Scene1Intro} from './Scene1Intro';
 import {Scene2Explorer} from './Scene2Explorer';
 import {Scene3GalleryMedia} from './Scene3GalleryMedia';
 import {Scene4CleanerStorage} from './Scene4CleanerStorage';
+import {Scene5StorageShare} from './Scene5StorageShare';
 import {Scene5Outro} from './Scene5Outro';
 
 function getBgmVolume(frame: number): number {
@@ -29,8 +30,8 @@ function getBgmVolume(frame: number): number {
     }
   }
 
-  // Duck smoothly to 0.18 while VO speaks, rise to 0.36 in opening/closing pauses
-  return 0.36 - speechWeight * (0.36 - 0.18);
+  // Duck smoothly to 0.15 while VO speaks, rise to 0.34 in opening/closing pauses
+  return 0.34 - speechWeight * (0.34 - 0.15);
 }
 
 export const FerroFilesShowcase: React.FC = () => {
@@ -38,11 +39,11 @@ export const FerroFilesShowcase: React.FC = () => {
     <FerroStage>
       {/* Background Music with Dynamic VO Ducking */}
       <Audio
-        src={staticFile('audio/bgm_46s.mp3')}
+        src={staticFile('audio/bgm_49s.mp3')}
         volume={(f) => getBgmVolume(f)}
       />
 
-      {/* Five Timed Indonesian Voice-Over Segments */}
+      {/* Six Timed Indonesian Voice-Over Segments (Afri eleven_v4) */}
       {VO_TRACKS.map((vo) => (
         <Sequence
           key={vo.file}
@@ -78,17 +79,25 @@ export const FerroFilesShowcase: React.FC = () => {
       </Sequence>
 
       <Sequence
-        from={SCENE_WINDOWS.cleanerStorage.start}
-        durationInFrames={SCENE_WINDOWS.cleanerStorage.duration}
-        name="Scene4CleanerStorage"
+        from={SCENE_WINDOWS.toolsCleaner.start}
+        durationInFrames={SCENE_WINDOWS.toolsCleaner.duration}
+        name="Scene4ToolsCleaner"
       >
         <Scene4CleanerStorage />
       </Sequence>
 
       <Sequence
+        from={SCENE_WINDOWS.storageShare.start}
+        durationInFrames={SCENE_WINDOWS.storageShare.duration}
+        name="Scene5StorageShare"
+      >
+        <Scene5StorageShare />
+      </Sequence>
+
+      <Sequence
         from={SCENE_WINDOWS.outro.start}
         durationInFrames={SCENE_WINDOWS.outro.duration}
-        name="Scene5Outro"
+        name="Scene6Outro"
       >
         <Scene5Outro />
       </Sequence>

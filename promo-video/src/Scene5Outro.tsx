@@ -6,7 +6,8 @@ import {EASE_OUT, reveal, SceneEnvelope} from './components/Motion';
 
 const HIGHLIGHTS = [
   'Rust Core + FTS5',
-  'XChaCha20 Vault',
+  'Compress & Convert',
+  'FerroDrop QR • iOS/PC',
   '4 Live Themes',
 ];
 
@@ -98,7 +99,7 @@ export const Scene5Outro: React.FC = () => {
             maxWidth: 900,
           }}
         >
-          Explorer • Gallery • Media Player • Archive
+          Explorer • Gallery • Tools • FerroDrop
         </div>
 
         {/* Feature Spec Chips */}
@@ -110,6 +111,7 @@ export const Scene5Outro: React.FC = () => {
             flexWrap: 'wrap',
             justifyContent: 'center',
             gap: 16,
+            maxWidth: 760,
             marginBottom: 58,
           }}
         >
@@ -175,7 +177,7 @@ export const Scene5Outro: React.FC = () => {
             letterSpacing: '0.07em',
           }}
         >
-          RELEASE v0.1.0 • OPEN SOURCE ANDROID
+          RELEASE v0.2 • OPEN SOURCE ANDROID
         </div>
       </div>
     </SceneEnvelope>

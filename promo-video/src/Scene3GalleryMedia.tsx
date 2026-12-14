@@ -131,14 +131,14 @@ export const Scene3GalleryMedia: React.FC = () => {
   const {durationInFrames} = useVideoConfig();
   const phoneEnter = reveal(frame, 2, 18, EASE_OUT);
 
-  // Proportional timing aligned with VO_3 (328 frames total):
-  // 0..24% Gallery scroll -> 22..34% Media3 Player HUD + PiP
-  // -> 34..65% Built-in PDF Reader + Zoom (1.0x -> 2.2x)
-  // -> 65..100% WhatsApp Bridge modal (Dokumen Kualitas Asli)
-  const scrollEnd = Math.round(durationInFrames * 0.24);
-  const hudStart = Math.round(durationInFrames * 0.22);
-  const pdfStart = Math.round(durationInFrames * 0.34);
-  const waStart = Math.round(durationInFrames * 0.65);
+  // Proportional timing aligned with VO_3 (277 frames total, VO starts local 12):
+  // 0..21% Gallery scroll -> 17..33% Media3 Player HUD + PiP
+  // -> 33..66% Built-in PDF Reader + Zoom (1.0x -> 2.2x)
+  // -> 66..100% WhatsApp Bridge modal (Dokumen Kualitas Asli)
+  const scrollEnd = Math.round(durationInFrames * 0.21);
+  const hudStart = Math.round(durationInFrames * 0.17);
+  const pdfStart = Math.round(durationInFrames * 0.33);
+  const waStart = Math.round(durationInFrames * 0.66);
 
   const gridScrollY = interpolate(frame, [6, scrollEnd], [0, -86], {
     extrapolateLeft: 'clamp',
