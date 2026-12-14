@@ -659,7 +659,8 @@ object SmartTransferOrchestrator {
         effectivePin: String?,
         hotspotSsid: String?,
         cleanupAction: (() -> Unit)?,
-        timeoutMs: Int
+        timeoutMs: Int,
+        lastErrorOut: AtomicReference<String?>? = null
     ): SmartConnectOutcome? = coroutineScope {
         if (targets.isEmpty()) return@coroutineScope null
         val results = targets.map { (url, factory) ->
@@ -671,7 +672,8 @@ object SmartTransferOrchestrator {
                     hotspotSsid = hotspotSsid,
                     connectionFactory = factory,
                     cleanupAction = cleanupAction,
-                    timeoutMs = timeoutMs
+                    timeoutMs = timeoutMs,
+                    lastErrorOut = lastErrorOut
                 )
             }
         }.awaitAll().filterNotNull()
@@ -687,9 +689,10 @@ object SmartTransferOrchestrator {
         hotspotSsid: String?,
         connectionFactory: ((URL) -> HttpURLConnection)?,
         cleanupAction: (() -> Unit)?,
-        timeoutMs: Int
+        timeoutMs: Int,
+        lastErrorOut: AtomicReference<String?>? = null
     ): SmartConnectOutcome? = withContext(Dispatchers.IO) {
-        when (FerroDropClient.probeManifestHead(baseUrl, effectivePin, connectionFactory, timeoutMs)) {
+        when (val probe = FerroDropClient.probeManifestHead(baseUrl, effectivePin, connectionFactory, timeoutMs)) {
             FerroDropClient.HeadProbeResult.Authorized -> {
                 SmartConnectOutcome.Connected(
                     ScopedPeerConnection(
@@ -718,7 +721,11 @@ object SmartTransferOrchestrator {
                 )
             }
 
-            is FerroDropClient.HeadProbeResult.Unreachable -> null
+            is FerroDropClient.HeadProbeResult.Unreachable -> {
+                lastErrorOut?.set(probe.reason)
+                runCatching { Log.w(TAG, "Probe failed url=$baseUrl kind=$kind reason=${probe.reason}") }
+                null
+            }
         }
     }
 
@@ -746,6 +753,7 @@ object SmartTransferOrchestrator {
                     fallbackPortUrls = fallbackPortUrls
                 )
                 onStep("Memverifikasi server FerroDrop di Hotspot $ssid...")
+                val lastError = AtomicReference<String?>(null)
                 try {
                     repeat(HOTSPOT_PING_ATTEMPTS) { attempt ->
                         val verified = probeEndpointBatch(
@@ -754,7 +762,8 @@ object SmartTransferOrchestrator {
                             effectivePin = effectivePin,
                             hotspotSsid = join.ssid,
                             cleanupAction = join.cleanupAction,
-                            timeoutMs = HOTSPOT_PING_TIMEOUT_MS
+                            timeoutMs = HOTSPOT_PING_TIMEOUT_MS,
+                            lastErrorOut = lastError
                         )
                         if (verified != null) {
                             return HotspotConnectInternal.Success(verified)
@@ -765,7 +774,8 @@ object SmartTransferOrchestrator {
                     }
                     join.cleanupAction()
                     val tried = candidates.joinToString(", ").ifBlank { cleanUrl }
-                    return HotspotConnectInternal.Failed("Server FerroDrop tidak merespons di $tried.")
+                    val detail = lastError.get()?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    return HotspotConnectInternal.Failed("Server FerroDrop tidak merespons di $tried$detail.")
                 } catch (ce: CancellationException) {
                     withContext(NonCancellable) { join.cleanupAction() }
                     throw ce
