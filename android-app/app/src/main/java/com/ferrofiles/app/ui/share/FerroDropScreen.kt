@@ -2,6 +2,7 @@ package com.ferrofiles.app.ui.share
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -10,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
@@ -57,6 +60,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PhoneIphone
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -65,6 +69,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiTethering
@@ -94,6 +99,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -102,6 +108,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -114,14 +123,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
 import com.ferrofiles.app.core.FerroCoreBridge
 import com.ferrofiles.app.core.FerroCoreBridge.toFerroEntry
 import com.ferrofiles.app.remote.RemoteConfigStore
 import com.ferrofiles.app.remote.RemoteProtocol
 import com.ferrofiles.app.remote.RemoteServerConfig
+import com.ferrofiles.app.service.ConnectedClientUiState
 import com.ferrofiles.app.service.ConnectedPeerUiState
 import com.ferrofiles.app.service.FerroDropService
 import com.ferrofiles.app.service.FerroDropState
+import com.ferrofiles.app.service.NearbyBlePeer
 import com.ferrofiles.app.share.BleProximityManager
 import com.ferrofiles.app.share.CloudDropSummary
 import com.ferrofiles.app.share.FerroDropCloudDrop
@@ -134,6 +147,10 @@ import com.ferrofiles.app.share.ResolvedTransportKind
 import com.ferrofiles.app.share.SharedDropItem
 import com.ferrofiles.app.share.SmartDropParseResult
 import com.ferrofiles.app.share.decodeSmartDropQr
+import com.ferrofiles.app.share.inferCategoryLabel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import com.ferrofiles.app.ui.components.FerroGlassCard
 import com.ferrofiles.app.ui.components.formatBytes
 import com.ferrofiles.app.ui.components.materialIconForName
@@ -156,12 +173,45 @@ import java.util.Locale
 fun FerroDropScreen(
     onBack: () -> Unit,
     onPickMoreFiles: () -> Unit = {},
-    onOpenReceivedFolder: (String) -> Unit = {}
+    onOpenReceivedFolder: (String) -> Unit = {},
+    onPreviewLocalFile: (String, String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val tokens = LocalFerroTheme.current
     val state by FerroDropService.state.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        FerroDropService.ensureNearbyPresenceReady(context)
+    }
+
+    LaunchedEffect(state.smartConnectStep, state.outgoingPairStep, state.connectedPeer?.isBusy) {
+        while (true) {
+            delay(8_500L)
+            if (state.smartConnectStep.isBlank() &&
+                state.outgoingPairStep.isBlank() &&
+                state.connectedPeer?.isBusy != true
+            ) {
+                FerroDropService.scanNearbyBleOnce(context)
+            }
+        }
+    }
+
+    val clientQuickPickLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            FerroDropService.sendPickedUrisToConnectedPeer(context, uris)
+        }
+    }
+
+    val hostQuickPickLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            FerroDropService.sendPickedUrisAsHost(context, uris)
+        }
+    }
 
     var showQrScanner by remember { mutableStateOf(false) }
     var pendingScannedQrForBle by remember { mutableStateOf<String?>(null) }
@@ -397,6 +447,22 @@ fun FerroDropScreen(
                                 onSendQueueToConnectedPeer = {
                                     FerroDropService.sendQueueToConnectedPeer(context)
                                 },
+                                onPickAndSendFilesAsClient = {
+                                    clientQuickPickLauncher.launch(arrayOf("*/*"))
+                                },
+                                onPickFromExplorerAsClient = onPickMoreFiles,
+                                onPreviewRemote = { remoteFile ->
+                                    FerroDropService.downloadRemoteFileForPreview(
+                                        context = context,
+                                        file = remoteFile,
+                                        onReady = { localPath, mime ->
+                                            onPreviewLocalFile(localPath, mime)
+                                        }
+                                    )
+                                },
+                                onDismissOffer = { offerSeq ->
+                                    FerroDropService.dismissHostOfferBanner(offerSeq)
+                                },
                                 onOpenWifiSettings = {
                                     runCatching {
                                         context.startActivity(
@@ -552,7 +618,26 @@ fun FerroDropScreen(
                     TransferCountersRow(state = state)
                 }
 
-                if (selectedMode == 1) {
+                if (state.connectedClients.isNotEmpty()) {
+                    item {
+                        ConnectedClientsHostCard(
+                            clients = state.connectedClients,
+                            sharedCount = state.sharedFiles.size,
+                            peerSendStatus = state.peerSendStatus,
+                            onPickAndSendFiles = { hostQuickPickLauncher.launch(arrayOf("*/*")) },
+                            onPickFromExplorer = onPickMoreFiles,
+                            onSendExistingQueue = { FerroDropService.sendExistingQueueAsHostOffer() },
+                            onRequestClientFile = { clientId, remoteFile ->
+                                FerroDropService.requestPullFromConnectedClient(clientId, remoteFile)
+                            },
+                            onDisconnectClient = { clientId ->
+                                FerroDropService.disconnectClientFromHost(clientId)
+                            }
+                        )
+                    }
+                }
+
+                if (selectedMode == 0 || selectedMode == 1) {
                     item {
                         NearbyPeersRadarCard(
                             state = state,
@@ -561,11 +646,14 @@ fun FerroDropScreen(
                                     FerroDropService.stopPeerDiscovery()
                                 } else {
                                     FerroDropService.startPeerDiscovery(context)
+                                    FerroDropService.scanNearbyBleOnce(context)
                                 }
                             },
-                            onSendToPeer = { peer ->
-                                FerroDropService.sendQueueToPeer(peer)
-                            }
+                            onScanBle = { FerroDropService.scanNearbyBleOnce(context) },
+                            onPairLanPeer = { peer -> FerroDropService.initiatePairWithLanPeer(context, peer) },
+                            onPairBlePeer = { blePeer -> FerroDropService.initiatePairWithBlePeer(context, blePeer) },
+                            onCancelPair = { FerroDropService.cancelOutgoingPair() },
+                            onSendToPeer = { peer -> FerroDropService.sendQueueToPeer(peer) }
                         )
                     }
                 }
@@ -641,6 +729,7 @@ fun FerroDropScreen(
                         items(state.sharedFiles, key = { it.id }) { item ->
                             SharedDropFileRow(
                                 item = item,
+                                onPreview = { onPreviewLocalFile(item.path, item.mimeType) },
                                 onRemove = { FerroDropService.removeFile(item.id) }
                             )
                         }
@@ -717,6 +806,7 @@ fun FerroDropScreen(
                         items(state.receivedFiles, key = { it.path }) { received ->
                             ReceivedDropFileRow(
                                 file = received,
+                                onPreview = { onPreviewLocalFile(received.path, received.mimeType) },
                                 onOpenFolder = {
                                     val dir = state.dropDirectoryPath.ifBlank {
                                         FerroDropService.resolveDropDirectory(context).absolutePath
@@ -768,13 +858,186 @@ fun FerroDropScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ConnectedClientsHostCard(
+    clients: List<ConnectedClientUiState>,
+    sharedCount: Int,
+    peerSendStatus: String?,
+    onPickAndSendFiles: () -> Unit,
+    onPickFromExplorer: () -> Unit,
+    onSendExistingQueue: () -> Unit,
+    onRequestClientFile: (String, PeerRemoteFile) -> Unit,
+    onDisconnectClient: (String) -> Unit
+) {
+    val tokens = LocalFerroTheme.current
+    FerroGlassCard(shape = RoundedCornerShape(22.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            clients.forEachIndexed { idx, client ->
+                if (idx > 0) Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(EmeraldAccent.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = EmeraldAccent)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = client.deviceName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Terhubung (${client.transportLabel}) • Saling kirim siap",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = EmeraldAccent
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onDisconnectClient(client.clientId) },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, RoseAccent.copy(alpha = 0.55f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text("Putuskan", fontSize = 11.sp, color = RoseAccent)
+                    }
+                }
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onPickAndSendFiles,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Pilih & Kirim File", fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onPickFromExplorer,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Pilih di Explorer", fontSize = 12.sp)
+                    }
+                    if (sharedCount > 0) {
+                        OutlinedButton(
+                            onClick = onSendExistingQueue,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text("Kirim Antrean ($sharedCount)", fontSize = 12.sp, color = EmeraldAccent)
+                        }
+                    }
+                }
+
+                if (!peerSendStatus.isNullOrBlank()) {
+                    Text(
+                        text = peerSendStatus,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                if (client.sharedFiles.isNotEmpty()) {
+                    Text(
+                        text = "File yang dibagikan ${client.deviceName} (${client.sharedFiles.size}):",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        client.sharedFiles.forEach { remote ->
+                            val (icon, tint) = materialIconForName(remote.name, isDirectory = false)
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = tokens.pillFieldSurface,
+                                border = BorderStroke(1.dp, tokens.cardBorder)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(tint.copy(alpha = 0.16f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = remote.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = formatBytes(remote.sizeBytes),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { onRequestClientFile(client.clientId, remote) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Ambil", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun NearbyPeersRadarCard(
     state: FerroDropState,
     onToggleScan: () -> Unit,
+    onScanBle: () -> Unit,
+    onPairLanPeer: (FerroDropPeer) -> Unit,
+    onPairBlePeer: (NearbyBlePeer) -> Unit,
+    onCancelPair: () -> Unit,
     onSendToPeer: (FerroDropPeer) -> Unit
 ) {
     val tokens = LocalFerroTheme.current
+    val totalFound = state.nearbyPeers.size + state.nearbyBlePeers.size
     FerroGlassCard(shape = RoundedCornerShape(20.dp)) {
         Column(
             modifier = Modifier
@@ -789,42 +1052,98 @@ private fun NearbyPeersRadarCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Perangkat Terdekat (FerroDrop Radar)",
+                        text = "Pengguna Sekitar ($totalFound)",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = if (state.isDiscoveringPeers) {
-                            "Memindai mDNS _ferrodrop._tcp di jaringan lokal..."
+                        text = if (state.isDiscoveringPeers || state.isScanningBlePeers) {
+                            "Mendeteksi otomatis perangkat di Wi-Fi LAN & Bluetooth sekitar..."
                         } else {
-                            "Kirim langsung ke perangkat Android / iOS terdekat"
+                            "Ketuk Hubungkan pada perangkat untuk konfirmasi dua arah"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                OutlinedButton(
-                    onClick = onToggleScan,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.isDiscoveringPeers) RoseAccent.copy(alpha = 0.6f) else tokens.cardBorder
-                    ),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = onScanBle,
+                        enabled = !state.isScanningBlePeers,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bluetooth,
+                            contentDescription = "Scan BLE",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onToggleScan,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.isDiscoveringPeers) RoseAccent.copy(alpha = 0.6f) else tokens.cardBorder
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.isDiscoveringPeers) Icons.Default.Stop else Icons.Default.Search,
+                            contentDescription = null,
+                            tint = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = if (state.isDiscoveringPeers) "Stop" else "Scan",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            if (state.outgoingPairStep.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
                 ) {
-                    Icon(
-                        imageVector = if (state.isDiscoveringPeers) Icons.Default.Stop else Icons.Default.Search,
-                        contentDescription = null,
-                        tint = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (state.isDiscoveringPeers) "Stop" else "Scan",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (state.isDiscoveringPeers) RoseAccent else MaterialTheme.colorScheme.primary
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = state.outgoingPairStep,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onCancelPair) {
+                                Text("Batal", fontSize = 11.sp, color = RoseAccent)
+                            }
+                        }
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(50)),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = tokens.cardBorder
+                        )
+                    }
                 }
             }
 
@@ -850,17 +1169,17 @@ private fun NearbyPeersRadarCard(
                 }
             }
 
-            if (state.nearbyPeers.isEmpty()) {
+            if (totalFound == 0) {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = tokens.pillFieldSurface,
                     border = BorderStroke(1.dp, tokens.cardBorder)
                 ) {
                     Text(
-                        text = if (state.isDiscoveringPeers) {
-                            "Menunggu perangkat lain mengaktifkan FerroDrop di Wi-Fi / Hotspot yang sama..."
+                        text = if (state.isDiscoveringPeers || state.isScanningBlePeers) {
+                            "Mencari pengguna FerroDrop terdekat di Wi-Fi & Bluetooth..."
                         } else {
-                            "Ketuk Scan untuk menemukan perangkat FerroDrop terdekat."
+                            "Buka FerroDrop di HP lain lalu ketuk Scan / Bluetooth untuk mendeteksi pengguna sekitar."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -885,6 +1204,9 @@ private fun NearbyPeersRadarCard(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .clickable(enabled = state.outgoingPairStep.isBlank()) {
+                                        onPairLanPeer(peer)
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -913,17 +1235,18 @@ private fun NearbyPeersRadarCard(
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
                                         )
                                         Surface(
                                             shape = RoundedCornerShape(999.dp),
-                                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                                            color = EmeraldAccent.copy(alpha = 0.16f)
                                         ) {
                                             Text(
-                                                text = peer.platform.uppercase(Locale.US),
+                                                text = "Wi-Fi LAN",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.secondary,
+                                                color = EmeraldAccent,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                             )
                                         }
@@ -938,22 +1261,103 @@ private fun NearbyPeersRadarCard(
                                     )
                                 }
                                 Button(
-                                    onClick = { onSendToPeer(peer) },
-                                    enabled = state.sharedFiles.isNotEmpty() && !state.isSendingToPeer,
+                                    onClick = { onPairLanPeer(peer) },
+                                    enabled = state.outgoingPairStep.isBlank(),
                                     shape = RoundedCornerShape(11.dp),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
+                                    Text("Hubungkan", fontSize = 11.sp, maxLines = 1)
+                                }
+                                if (state.sharedFiles.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = { onSendToPeer(peer) },
+                                        enabled = !state.isSendingToPeer,
+                                        shape = RoundedCornerShape(11.dp),
+                                        border = BorderStroke(1.dp, tokens.cardBorder),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Kirim langsung",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    state.nearbyBlePeers.forEach { blePeer ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = tokens.pillFieldSurface,
+                            border = BorderStroke(1.dp, tokens.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = state.outgoingPairStep.isBlank()) {
+                                        onPairBlePeer(blePeer)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        imageVector = Icons.Default.Bluetooth,
                                         contentDescription = null,
-                                        modifier = Modifier.size(14.dp)
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(20.dp)
                                     )
-                                    Spacer(Modifier.width(5.dp))
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = blePeer.deviceName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.18f)
+                                        ) {
+                                            Text(
+                                                text = "Bluetooth",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = "Kirim Antrean (${state.sharedFiles.size})",
-                                        fontSize = 11.sp,
-                                        maxLines = 1
+                                        text = "Sinyal ${blePeer.rssi} dBm • siap konfirmasi Hotspot/LAN",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
+                                }
+                                Button(
+                                    onClick = { onPairBlePeer(blePeer) },
+                                    enabled = state.outgoingPairStep.isBlank(),
+                                    shape = RoundedCornerShape(11.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Hubungkan", fontSize = 11.sp, maxLines = 1)
                                 }
                             }
                         }
@@ -1055,6 +1459,10 @@ private fun SmartAutoModeSection(
     onDownloadSingle: (PeerRemoteFile) -> Unit,
     onDownloadAll: () -> Unit,
     onSendQueueToConnectedPeer: () -> Unit,
+    onPickAndSendFilesAsClient: () -> Unit,
+    onPickFromExplorerAsClient: () -> Unit,
+    onPreviewRemote: (PeerRemoteFile) -> Unit,
+    onDismissOffer: (Long) -> Unit,
     onOpenWifiSettings: () -> Unit,
     onRetryManualWifi: () -> Unit,
     onDisconnectPeer: () -> Unit
@@ -1368,6 +1776,10 @@ private fun SmartAutoModeSection(
                 onDownloadSingle = onDownloadSingle,
                 onDownloadAll = onDownloadAll,
                 onSendQueue = onSendQueueToConnectedPeer,
+                onPickAndSend = onPickAndSendFilesAsClient,
+                onPickFromExplorer = onPickFromExplorerAsClient,
+                onPreviewRemote = onPreviewRemote,
+                onDismissOffer = onDismissOffer,
                 onCopyText = onCopyText,
                 onOpenWifiSettings = onOpenWifiSettings,
                 onRetryManualWifi = onRetryManualWifi,
@@ -1436,6 +1848,10 @@ private fun ConnectedPeerCard(
     onDownloadSingle: (PeerRemoteFile) -> Unit,
     onDownloadAll: () -> Unit,
     onSendQueue: () -> Unit,
+    onPickAndSend: () -> Unit,
+    onPickFromExplorer: () -> Unit,
+    onPreviewRemote: (PeerRemoteFile) -> Unit,
+    onDismissOffer: (Long) -> Unit,
     onCopyText: (String, String) -> Unit,
     onOpenWifiSettings: () -> Unit,
     onRetryManualWifi: () -> Unit,
@@ -1701,16 +2117,63 @@ private fun ConnectedPeerCard(
             }
 
             if (peer.baseUrl.isNotBlank()) {
-                Row(
+                if (peer.incomingOfferCount > 0) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = EmeraldAccent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${peer.deviceName} mengirim ${peer.incomingOfferCount} file baru",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = EmeraldAccent
+                                )
+                                Text(
+                                    text = "Ketuk Terima & Unduh atau pilih file di daftar bawah.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    onDismissOffer(peer.incomingOfferSeq)
+                                    onDownloadAll()
+                                },
+                                enabled = !peer.isBusy && peer.files.isNotEmpty(),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text("Terima & Unduh", fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = { onDismissOffer(peer.incomingOfferSeq) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Tutup", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = onDownloadAll,
                         enabled = peer.files.isNotEmpty() && !peer.isBusy,
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(5.dp))
@@ -1721,22 +2184,46 @@ private fun ConnectedPeerCard(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    OutlinedButton(
-                        onClick = onSendQueue,
-                        enabled = sharedCount > 0 && !peer.isBusy,
+                    Button(
+                        onClick = onPickAndSend,
+                        enabled = !peer.isBusy,
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, tokens.cardBorder),
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondary,
+                            contentColor = MaterialTheme.colorScheme.onSecondary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "Kirim Antrean ($sharedCount)",
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Text("Pilih & Kirim", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = onPickFromExplorer,
+                        enabled = !peer.isBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, tokens.cardBorder),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Dari Explorer", fontSize = 12.sp, maxLines = 1)
+                    }
+                    if (sharedCount > 0) {
+                        OutlinedButton(
+                            onClick = onSendQueue,
+                            enabled = !peer.isBusy,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = "Kirim Antrean ($sharedCount)",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
@@ -1747,7 +2234,7 @@ private fun ConnectedPeerCard(
                         border = BorderStroke(1.dp, tokens.cardBorder)
                     ) {
                         Text(
-                            text = "Pengirim belum membagikan file di antrean. Anda tetap dapat mengirim file dari antrean Anda.",
+                            text = "Pengirim belum membagikan file di antrean. Ketuk 'Pilih & Kirim' untuk langsung mengirim balik ke ${peer.deviceName}.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier
@@ -1758,7 +2245,6 @@ private fun ConnectedPeerCard(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         peer.files.forEach { remoteFile ->
-                            val (icon, tint) = materialIconForName(remoteFile.name, isDirectory = false)
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = tokens.pillFieldSurface,
@@ -1767,19 +2253,17 @@ private fun ConnectedPeerCard(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .clickable(enabled = !peer.isBusy) { onPreviewRemote(remoteFile) }
                                         .padding(horizontal = 12.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(tint.copy(alpha = 0.16f)),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
-                                    }
+                                    RemoteDropThumbnail(
+                                        fileId = remoteFile.id,
+                                        fileName = remoteFile.name,
+                                        mimeType = remoteFile.mimeType,
+                                        cacheKey = "${peer.baseUrl}:${remoteFile.id}:${peer.pinUsed}"
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = remoteFile.name,
@@ -1789,9 +2273,21 @@ private fun ConnectedPeerCard(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = formatBytes(remoteFile.sizeBytes),
+                                            text = "${formatBytes(remoteFile.sizeBytes)} • Ketuk untuk preview",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onPreviewRemote(remoteFile) },
+                                        enabled = !peer.isBusy,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Visibility,
+                                            contentDescription = "Preview",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                     Button(
@@ -3537,29 +4033,146 @@ private fun DropTabPill(
 }
 
 @Composable
+private fun LocalDropThumbnail(
+    path: String,
+    fileName: String,
+    mimeType: String,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val (icon, tint) = materialIconForName(fileName, isDirectory = false)
+    val category = remember(fileName, mimeType) { inferCategoryLabel(fileName, mimeType) }
+    val isVisualMedia = category == "Image" || category == "Video"
+    val shape = RoundedCornerShape(11.dp)
+
+    Box(
+        modifier = modifier
+            .size(46.dp)
+            .clip(shape)
+            .background(tint.copy(alpha = 0.16f))
+            .border(1.dp, tint.copy(alpha = 0.28f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isVisualMedia) {
+            val imageReq = remember(path, context) {
+                ImageRequest.Builder(context)
+                    .data(File(path))
+                    .size(160)
+                    .build()
+            }
+            AsyncImage(
+                model = imageReq,
+                contentDescription = fileName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (category == "Video") {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        } else {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(23.dp))
+        }
+    }
+}
+
+@Composable
+private fun RemoteDropThumbnail(
+    fileId: String,
+    fileName: String,
+    mimeType: String,
+    cacheKey: String,
+    modifier: Modifier = Modifier
+) {
+    val (icon, tint) = materialIconForName(fileName, isDirectory = false)
+    val category = remember(fileName, mimeType) { inferCategoryLabel(fileName, mimeType) }
+    val isVisualMedia = category == "Image" || category == "Video"
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, cacheKey, isVisualMedia) {
+        if (!isVisualMedia) {
+            value = null
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            val bytes = FerroDropService.fetchRemoteThumbnailBytes(fileId)
+            if (bytes != null && bytes.isNotEmpty()) {
+                runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+            } else {
+                null
+            }
+        }
+    }
+
+    val shape = RoundedCornerShape(11.dp)
+    Box(
+        modifier = modifier
+            .size(46.dp)
+            .clip(shape)
+            .background(tint.copy(alpha = 0.16f))
+            .border(1.dp, tint.copy(alpha = 0.28f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = fileName,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (category == "Video") {
+                Box(
+                    modifier = Modifier
+                        .size(20.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.55f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        } else {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
 private fun SharedDropFileRow(
     item: SharedDropItem,
+    onPreview: () -> Unit,
     onRemove: () -> Unit
 ) {
-    val (icon, tint) = materialIconForName(item.name, isDirectory = false)
     FerroGlassCard(shape = RoundedCornerShape(16.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .clickable(onClick = onPreview)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(tint.copy(alpha = 0.16f))
-                    .border(1.dp, tint.copy(alpha = 0.28f), RoundedCornerShape(11.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
-            }
+            LocalDropThumbnail(
+                path = item.path,
+                fileName = item.name,
+                mimeType = item.mimeType
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.name,
@@ -3569,9 +4182,16 @@ private fun SharedDropFileRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${formatBytes(item.sizeBytes)} • ${item.category}",
+                    text = "${formatBytes(item.sizeBytes)} • ${item.category} • Ketuk preview",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onPreview) {
+                Icon(
+                    imageVector = Icons.Default.Visibility,
+                    contentDescription = "Preview",
+                    tint = MaterialTheme.colorScheme.primary
                 )
             }
             IconButton(onClick = onRemove) {
@@ -3588,9 +4208,9 @@ private fun SharedDropFileRow(
 @Composable
 private fun ReceivedDropFileRow(
     file: ReceivedDropFile,
+    onPreview: () -> Unit,
     onOpenFolder: () -> Unit
 ) {
-    val (icon, tint) = materialIconForName(file.name, isDirectory = false)
     val timeText = remember(file.receivedAtEpochMs) {
         if (file.receivedAtEpochMs > 0L) {
             SimpleDateFormat("HH:mm • dd MMM", Locale.getDefault()).format(Date(file.receivedAtEpochMs))
@@ -3603,21 +4223,16 @@ private fun ReceivedDropFileRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onOpenFolder)
+                .clickable(onClick = onPreview)
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(tint.copy(alpha = 0.16f))
-                    .border(1.dp, tint.copy(alpha = 0.28f), RoundedCornerShape(11.dp)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
-            }
+            LocalDropThumbnail(
+                path = file.path,
+                fileName = file.name,
+                mimeType = file.mimeType
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = file.name,
@@ -3638,11 +4253,18 @@ private fun ReceivedDropFileRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            IconButton(onClick = onPreview) {
+                Icon(
+                    imageVector = Icons.Default.Visibility,
+                    contentDescription = "Preview",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
             IconButton(onClick = onOpenFolder) {
                 Icon(
                     imageVector = Icons.Default.FolderOpen,
                     contentDescription = "Buka Folder",
-                    tint = MaterialTheme.colorScheme.primary
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }

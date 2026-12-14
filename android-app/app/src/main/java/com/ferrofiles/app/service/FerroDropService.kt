@@ -8,16 +8,25 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.OpenableColumns
 import android.util.Log
+import android.util.LruCache
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -29,7 +38,9 @@ import com.ferrofiles.app.remote.RemoteServerConfig
 import com.ferrofiles.app.share.BleControlHandler
 import com.ferrofiles.app.share.BleHotspotResponse
 import com.ferrofiles.app.share.BleProximityManager
+import com.ferrofiles.app.share.BleProximityResult
 import com.ferrofiles.app.share.CloudDropSummary
+import com.ferrofiles.app.share.ConnectedClientSnapshot
 import com.ferrofiles.app.share.DownloadResult
 import com.ferrofiles.app.share.FerroDropClient
 import com.ferrofiles.app.share.FerroDropCloudDrop
@@ -41,6 +52,8 @@ import com.ferrofiles.app.share.HotspotCredentials
 import com.ferrofiles.app.share.HotspotJoinResult
 import com.ferrofiles.app.share.ManifestResult
 import com.ferrofiles.app.share.OfflineHotspotManager
+import com.ferrofiles.app.share.PairPollResult
+import com.ferrofiles.app.share.PairRequestRecord
 import com.ferrofiles.app.share.PeerRemoteFile
 import com.ferrofiles.app.share.ReceivedDropFile
 import com.ferrofiles.app.share.ResolvedTransportKind
@@ -56,11 +69,13 @@ import com.ferrofiles.app.share.buildHotspotCandidateUrls
 import com.ferrofiles.app.share.decodeSmartDropQr
 import com.ferrofiles.app.share.detectLanIpv4Addresses
 import com.ferrofiles.app.share.encodeSmartDropQr
+import com.ferrofiles.app.share.ensureUniqueFile
 import com.ferrofiles.app.share.generateSmartSessionId
 import com.ferrofiles.app.share.inferCategoryLabel
 import com.ferrofiles.app.share.inferMimeType
 import com.ferrofiles.app.share.isHotspotCandidateAddress
 import com.ferrofiles.app.share.payloadFromWebUrl
+import com.ferrofiles.app.share.sanitizeUploadFilename
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,11 +89,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -98,7 +116,33 @@ data class ConnectedPeerUiState(
     val statusMessage: String? = null,
     val errorMessage: String? = null,
     val manualWifiFallback: SmartConnectOutcome.ManualWifiFallbackRequired? = null,
-    val needsPinPrompt: Boolean = false
+    val needsPinPrompt: Boolean = false,
+    val incomingOfferCount: Int = 0,
+    val incomingOfferSeq: Long = 0L
+)
+
+data class NearbyBlePeer(
+    val address: String,
+    val deviceName: String,
+    val rssi: Int,
+    val sessionIdHint: String? = null,
+    val lanUrlHint: String? = null
+)
+
+data class IncomingPairRequestUiState(
+    val id: String,
+    val requesterName: String,
+    val transportLabel: String,
+    val isBle: Boolean
+)
+
+data class ConnectedClientUiState(
+    val clientId: String,
+    val deviceName: String,
+    val transportLabel: String,
+    val sharedFiles: List<PeerRemoteFile>,
+    val pendingPullIds: List<String> = emptyList(),
+    val statusMessage: String? = null
 )
 
 data class FerroDropState(
@@ -116,11 +160,16 @@ data class FerroDropState(
     val lastError: String? = null,
     val dropDirectoryPath: String = "",
     val nearbyPeers: List<FerroDropPeer> = emptyList(),
+    val nearbyBlePeers: List<NearbyBlePeer> = emptyList(),
     val isDiscoveringPeers: Boolean = false,
+    val isScanningBlePeers: Boolean = false,
     val isSendingToPeer: Boolean = false,
     val sendProgressText: String? = null,
     val peerSendStatus: String? = null,
     val pendingPinPeer: FerroDropPeer? = null,
+    val incomingPairRequest: IncomingPairRequestUiState? = null,
+    val outgoingPairStep: String = "",
+    val connectedClients: List<ConnectedClientUiState> = emptyList(),
     // Mode Luring (Offline Hotspot AP)
     val isHotspotRunning: Boolean = false,
     val hotspotSsid: String = "",
@@ -252,6 +301,39 @@ class FerroDropService : Service() {
                 updateOngoingNotification(_state.value)
             }
 
+            override fun onIncomingPairRequest(request: PairRequestRecord) {
+                val expectedSid = _state.value.smartSessionId
+                if (expectedSid.isNotBlank() && request.sessionId == expectedSid) {
+                    // Self or matching QR probe is skipped only if explicitly marked self; normal LAN peer prompts user
+                }
+                _state.update {
+                    it.copy(
+                        incomingPairRequest = IncomingPairRequestUiState(
+                            id = request.requestId,
+                            requesterName = request.requesterName,
+                            transportLabel = request.transportLabel,
+                            isBle = false
+                        )
+                    )
+                }
+            }
+
+            override fun onConnectedClientsChanged(clients: List<ConnectedClientSnapshot>) {
+                _state.update { prev ->
+                    prev.copy(
+                        connectedClients = clients.map { c ->
+                            ConnectedClientUiState(
+                                clientId = c.clientId,
+                                deviceName = c.deviceName,
+                                transportLabel = c.transportLabel,
+                                sharedFiles = c.sharedFiles,
+                                pendingPullIds = c.pendingPullIds
+                            )
+                        }
+                    )
+                }
+            }
+
             override fun onServerError(message: String) {
                 _state.update { it.copy(lastError = message) }
             }
@@ -259,13 +341,15 @@ class FerroDropService : Service() {
 
         val snapshot = _state.value
         val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+        val appCtxForThumbs = applicationContext
         val server = FerroDropServer(
             dropDirectory = dropDir,
             deviceName = deviceLabel,
             preferredPort = FerroDropServer.DEFAULT_PORT,
             initialPinEnabled = snapshot.pinEnabled,
             initialPinCode = snapshot.pinCode,
-            listener = listener
+            listener = listener,
+            thumbnailProvider = { item -> buildCachedThumbnailJpeg(appCtxForThumbs, item) }
         ).apply {
             setSharedFiles(snapshot.sharedFiles)
         }
@@ -363,7 +447,10 @@ class FerroDropService : Service() {
                 smartBleStatus = "",
                 smartQrString = "",
                 smartConnectStep = "",
-                connectedPeer = null
+                connectedPeer = null,
+                incomingPairRequest = null,
+                outgoingPairStep = "",
+                connectedClients = emptyList()
             )
         }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -570,7 +657,10 @@ class FerroDropService : Service() {
                 smartBleStatus = "",
                 smartQrString = "",
                 smartConnectStep = "",
-                connectedPeer = null
+                connectedPeer = null,
+                incomingPairRequest = null,
+                outgoingPairStep = "",
+                connectedClients = emptyList()
             )
         }
         super.onDestroy()
@@ -608,6 +698,26 @@ class FerroDropService : Service() {
         private var cloudUploadJob: Job? = null
         private var smartConnectJob: Job? = null
         private var smartDownloadJob: Job? = null
+        private var sessionSyncJob: Job? = null
+        private var bleScanJob: Job? = null
+        private var outgoingPairJob: Job? = null
+        private val outgoingPairGeneration = AtomicLong(0L)
+        private val localClientId: String = UUID.randomUUID().toString()
+        @Volatile
+        private var dismissedOfferSeq: Long = 0L
+
+        private val thumbByteCache = object : LruCache<String, ByteArray>(4 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: ByteArray): Int = value.size
+        }
+
+        private class PendingBlePairHolder(
+            val id: String,
+            val latch: CountDownLatch = CountDownLatch(1),
+            val approved: AtomicBoolean = AtomicBoolean(false),
+            val resolved: AtomicBoolean = AtomicBoolean(false)
+        )
+        @Volatile
+        private var pendingBlePair: PendingBlePairHolder? = null
 
         @Volatile
         private var activeScopedConnection: ScopedPeerConnection? = null
@@ -979,6 +1089,9 @@ class FerroDropService : Service() {
                 prev.copy(sharedFiles = mergeSharedItems(prev.sharedFiles, items))
             }
             syncServerAndNotification()
+            if (activeServer?.getConnectedClientsSnapshot()?.isNotEmpty() == true) {
+                activeServer?.bumpHostOffer(items.size)
+            }
         }
 
         fun removeFile(id: String) {
@@ -1672,6 +1785,94 @@ class FerroDropService : Service() {
                     }
                     return BleHotspotResponse.Busy
                 }
+
+                override fun onProbeInfo(): BleHotspotResponse {
+                    val deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+                    val st = _state.value
+                    val lanUrl = st.url.takeIf { st.isRunning && !isLoopbackServerUrl(it) }.orEmpty()
+                    return BleHotspotResponse.Info(
+                        deviceName = deviceLabel,
+                        sessionId = st.smartSessionId,
+                        lanUrl = lanUrl
+                    )
+                }
+
+                override fun onPairRequest(requesterName: String): BleHotspotResponse {
+                    if (smartGen != smartAutoGeneration.get()) {
+                        return BleHotspotResponse.Error("Sesi Smart Share sudah berhenti.")
+                    }
+                    val holder = PendingBlePairHolder(id = "ble-${UUID.randomUUID()}")
+                    pendingBlePair = holder
+                    _state.update {
+                        it.copy(
+                            incomingPairRequest = IncomingPairRequestUiState(
+                                id = holder.id,
+                                requesterName = requesterName,
+                                transportLabel = "Bluetooth Sekitar / Hotspot",
+                                isBle = true
+                            )
+                        )
+                    }
+                    val responded = runCatching { holder.latch.await(30, TimeUnit.SECONDS) }.getOrDefault(false)
+                    if (pendingBlePair?.id == holder.id) {
+                        pendingBlePair = null
+                        _state.update { cur ->
+                            if (cur.incomingPairRequest?.id == holder.id) cur.copy(incomingPairRequest = null) else cur
+                        }
+                    }
+                    if (!responded || !holder.approved.get()) {
+                        return BleHotspotResponse.Error("Permintaan koneksi ditolak atau batas waktu habis.")
+                    }
+
+                    val approvedPin = _state.value.let { if (it.pinEnabled) it.pinCode else null }
+                    val existingCreds = hotspotManager.currentCredentials()
+                    if (hotspotManager.isHotspotActive() && existingCreds != null) {
+                        runBlocking { ensureServerRunningAndAwaitPort(appCtx) }
+                        refreshServerUrls(preferHotspot = true)
+                        val url = activeServer?.primaryLanUrl(preferHotspot = true)
+                            ?.takeUnless { isLoopbackServerUrl(it) }
+                            .orEmpty()
+                        return BleHotspotResponse.Hotspot(
+                            ssid = existingCreds.ssid,
+                            password = existingCreds.passphrase,
+                            url = url,
+                            approvedPin = approvedPin
+                        )
+                    }
+
+                    val hsLatch = CountDownLatch(1)
+                    val replyRef = AtomicReference<BleHotspotResponse?>(null)
+                    startOfflineHotspotInternal(
+                        context = appCtx,
+                        onStartedReady = { creds, url ->
+                            replyRef.compareAndSet(
+                                null,
+                                BleHotspotResponse.Hotspot(
+                                    ssid = creds.ssid,
+                                    password = creds.passphrase,
+                                    url = url.takeUnless { isLoopbackServerUrl(it) }.orEmpty(),
+                                    approvedPin = approvedPin
+                                )
+                            )
+                            hsLatch.countDown()
+                        },
+                        onFailure = { message ->
+                            val fallbackLan = _state.value.url.takeUnless { isLoopbackServerUrl(it) }.orEmpty()
+                            if (fallbackLan.isNotBlank()) {
+                                replyRef.compareAndSet(null, BleHotspotResponse.Lan(fallbackLan, approvedPin))
+                            } else {
+                                replyRef.compareAndSet(null, BleHotspotResponse.Error(message))
+                            }
+                            hsLatch.countDown()
+                        }
+                    )
+                    val completed = runCatching { hsLatch.await(12, TimeUnit.SECONDS) }.getOrDefault(false)
+                    return if (completed) {
+                        replyRef.get() ?: BleHotspotResponse.Error("Gagal menyiapkan koneksi setelah konfirmasi.")
+                    } else {
+                        BleHotspotResponse.Error("Waktu tunggu menyalakan Hotspot habis.")
+                    }
+                }
             }
 
         private fun inspectNetworkCapabilities(context: Context): Pair<Boolean, Boolean> {
@@ -1836,6 +2037,7 @@ class FerroDropService : Service() {
                                     )
                                 )
                             }
+                            startClientSessionSyncLoop(appCtx, updatedConn, gen)
                         }
 
                         is ManifestResult.PinRequired -> {
@@ -2251,6 +2453,7 @@ class FerroDropService : Service() {
                                     if (gen != smartConnectGeneration.get()) return@launch
                                     val displayName = manifestRes.manifest.deviceName
                                         .ifBlank { payload.deviceName.ifBlank { "FerroDrop Peer" } }
+                                    dismissedOfferSeq = 0L
                                     _state.update {
                                         it.copy(
                                             smartConnectStep = "",
@@ -2265,6 +2468,7 @@ class FerroDropService : Service() {
                                             )
                                         )
                                     }
+                                    startClientSessionSyncLoop(appCtx, conn, gen)
                                 }
 
                                 is ManifestResult.PinRequired -> {
@@ -2494,6 +2698,7 @@ class FerroDropService : Service() {
                                         )
                                     )
                                 }
+                                startClientSessionSyncLoop(appCtx, conn, gen)
                             }
                             is ManifestResult.PinRequired -> {
                                 _state.update {
@@ -2576,9 +2781,721 @@ class FerroDropService : Service() {
         }
 
         private fun closeActiveScopedConnection() {
+            sessionSyncJob?.cancel()
+            sessionSyncJob = null
             val conn = activeScopedConnection
             activeScopedConnection = null
             runCatching { conn?.close() }
+        }
+
+        fun ensureNearbyPresenceReady(context: Context) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            if (!_state.value.isRunning) {
+                start(appCtx)
+            }
+            if (!isDiscoveringFlag.get()) {
+                startPeerDiscovery(appCtx)
+            }
+            if (!_state.value.smartAutoEnabled &&
+                BleProximityManager.hasSenderBlePermissions(appCtx) &&
+                BleProximityManager.isBluetoothReady(appCtx)
+            ) {
+                // Turn on passive Smart Share BLE beacon without blocking Wi-Fi or hotspot
+                val sid = _state.value.smartSessionId.ifBlank { generateSmartSessionId() }
+                val gen = smartAutoGeneration.incrementAndGet()
+                val (wifiConnected, internetAvailable) = inspectNetworkCapabilities(appCtx)
+                _state.update {
+                    it.copy(
+                        smartAutoEnabled = true,
+                        smartSessionId = sid,
+                        isWifiConnected = wifiConnected,
+                        hasInternet = internetAvailable
+                    ).withSyncedSmartQr()
+                }
+                companionScope.launch {
+                    val port = ensureServerRunningAndAwaitPort(appCtx)
+                    if (port != null && port > 0 && gen == smartAutoGeneration.get()) {
+                        startBleAdvertisingIfReady(appCtx, sid, gen)
+                    }
+                }
+            }
+            scanNearbyBleOnce(appCtx)
+        }
+
+        fun scanNearbyBleOnce(context: Context) {
+            val appCtx = context.applicationContext
+            if (!BleProximityManager.hasScannerBlePermissions(appCtx) ||
+                !BleProximityManager.isBluetoothReady(appCtx)
+            ) {
+                return
+            }
+            if (bleScanJob?.isActive == true) return
+            bleScanJob = companionScope.launch {
+                _state.update { it.copy(isScanningBlePeers = true) }
+                try {
+                    val found = BleProximityManager.scanNearbyFerroDevices(appCtx, scanDurationMs = 2_400L)
+                    val selfLan = _state.value.url.trim().trimEnd('/')
+                    val selfSid = _state.value.smartSessionId
+                    val mapped = found.filter { peer ->
+                        (selfSid.isBlank() || peer.sessionIdHint != selfSid) &&
+                            (selfLan.isBlank() || peer.lanUrlHint?.trim()?.trimEnd('/') != selfLan)
+                    }.map { d ->
+                        NearbyBlePeer(
+                            address = d.address,
+                            deviceName = d.deviceName,
+                            rssi = d.rssi,
+                            sessionIdHint = d.sessionIdHint,
+                            lanUrlHint = d.lanUrlHint
+                        )
+                    }
+                    _state.update { it.copy(nearbyBlePeers = mapped) }
+                } finally {
+                    _state.update { it.copy(isScanningBlePeers = false) }
+                }
+            }
+        }
+
+        fun respondToIncomingPairRequest(context: Context, accept: Boolean) {
+            val appCtx = context.applicationContext
+            val req = _state.value.incomingPairRequest ?: return
+            _state.update { it.copy(incomingPairRequest = null) }
+            if (req.isBle) {
+                val holder = pendingBlePair
+                if (holder != null && holder.id == req.id) {
+                    holder.approved.set(accept)
+                    holder.resolved.set(true)
+                    holder.latch.countDown()
+                }
+            } else {
+                if (accept) {
+                    if (!_state.value.isRunning) start(appCtx)
+                    activeServer?.approvePairRequest(req.id, _state.value.smartQrString)
+                    Handler(Looper.getMainLooper()).post {
+                        Toast.makeText(appCtx, "Koneksi disetujui • menunggu ${req.requesterName}", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    activeServer?.rejectPairRequest(req.id)
+                }
+            }
+        }
+
+        fun cancelOutgoingPair() {
+            outgoingPairGeneration.incrementAndGet()
+            outgoingPairJob?.cancel()
+            outgoingPairJob = null
+            _state.update { it.copy(outgoingPairStep = "") }
+        }
+
+        fun initiatePairWithLanPeer(context: Context, peer: FerroDropPeer) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val pairGen = outgoingPairGeneration.incrementAndGet()
+            outgoingPairJob?.cancel()
+            val reqId = "pair-${UUID.randomUUID()}"
+            val callerName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+
+            _state.update {
+                it.copy(
+                    outgoingPairStep = "Menunggu konfirmasi di ${peer.displayName}...",
+                    lastError = null
+                )
+            }
+            outgoingPairJob = companionScope.launch {
+                val sent = FerroDropClient.sendPairRequest(
+                    peerUrl = peer.url,
+                    requestId = reqId,
+                    requesterName = callerName,
+                    requesterUrl = _state.value.url,
+                    transportLabel = "Wi-Fi LAN",
+                    sessionId = _state.value.smartSessionId
+                )
+                if (pairGen != outgoingPairGeneration.get()) return@launch
+                if (!sent) {
+                    _state.update {
+                        it.copy(
+                            outgoingPairStep = "",
+                            lastError = "Tidak dapat mengirim permintaan konfirmasi ke ${peer.displayName}."
+                        )
+                    }
+                    return@launch
+                }
+
+                repeat(60) {
+                    if (pairGen != outgoingPairGeneration.get()) return@launch
+                    when (val poll = FerroDropClient.pollPairStatus(peer.url, reqId)) {
+                        is PairPollResult.Approved -> {
+                            _state.update { it.copy(outgoingPairStep = "") }
+                            val connGen = smartConnectGeneration.incrementAndGet()
+                            smartConnectJob?.cancel()
+                            smartDownloadJob?.cancel()
+                            closeActiveScopedConnection()
+                            val payload = SmartDropPayload(
+                                version = 1,
+                                sessionId = "pair-$reqId",
+                                deviceName = poll.deviceName,
+                                pin = poll.pin,
+                                lanUrls = listOf(peer.url)
+                            )
+                            connectSmartPayloadInternal(appCtx, connGen, payload, poll.pin)
+                            return@launch
+                        }
+                        is PairPollResult.Rejected -> {
+                            _state.update { it.copy(outgoingPairStep = "", lastError = poll.reason) }
+                            return@launch
+                        }
+                        is PairPollResult.Error -> {
+                            _state.update { it.copy(outgoingPairStep = "", lastError = poll.message) }
+                            return@launch
+                        }
+                        PairPollResult.Pending -> delay(500)
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        outgoingPairStep = "",
+                        lastError = "Konfirmasi di ${peer.displayName} melewati batas waktu."
+                    )
+                }
+            }
+        }
+
+        fun initiatePairWithBlePeer(context: Context, blePeer: NearbyBlePeer) {
+            val appCtx = context.applicationContext
+            appContextRef = appCtx
+            val pairGen = outgoingPairGeneration.incrementAndGet()
+            outgoingPairJob?.cancel()
+            val callerName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+            val sid = blePeer.sessionIdHint.orEmpty()
+            if (sid.isBlank()) {
+                _state.update {
+                    it.copy(lastError = "Sesi perangkat ${blePeer.deviceName} belum siap. Scan ulang sebentar.")
+                }
+                return
+            }
+
+            _state.update {
+                it.copy(
+                    outgoingPairStep = "Menunggu konfirmasi di ${blePeer.deviceName}...",
+                    lastError = null
+                )
+            }
+            outgoingPairJob = companionScope.launch {
+                val res = BleProximityManager.requestPairOverBle(
+                    context = appCtx,
+                    deviceAddress = blePeer.address,
+                    sessionId = sid,
+                    requesterName = callerName
+                )
+                if (pairGen != outgoingPairGeneration.get()) return@launch
+                _state.update { it.copy(outgoingPairStep = "") }
+
+                when (res) {
+                    is BleProximityResult.NearbyHotspot -> {
+                        val payload = SmartDropPayload(
+                            version = 1,
+                            sessionId = sid,
+                            deviceName = blePeer.deviceName,
+                            pin = res.approvedPin,
+                            lanUrls = listOfNotNull(blePeer.lanUrlHint),
+                            hotspotSsid = res.ssid,
+                            hotspotPassword = res.password,
+                            hotspotUrl = res.url
+                        )
+                        val connGen = smartConnectGeneration.incrementAndGet()
+                        smartConnectJob?.cancel()
+                        smartDownloadJob?.cancel()
+                        closeActiveScopedConnection()
+                        connectSmartPayloadInternal(appCtx, connGen, payload, res.approvedPin)
+                    }
+                    is BleProximityResult.NearbyLan -> {
+                        val payload = SmartDropPayload(
+                            version = 1,
+                            sessionId = sid,
+                            deviceName = blePeer.deviceName,
+                            pin = res.approvedPin,
+                            lanUrls = listOf(res.url)
+                        )
+                        val connGen = smartConnectGeneration.incrementAndGet()
+                        smartConnectJob?.cancel()
+                        smartDownloadJob?.cancel()
+                        closeActiveScopedConnection()
+                        connectSmartPayloadInternal(appCtx, connGen, payload, res.approvedPin)
+                    }
+                    is BleProximityResult.NearbyButHotspotFailed -> {
+                        _state.update { it.copy(lastError = res.reason) }
+                    }
+                    BleProximityResult.NotNearby -> {
+                        _state.update { it.copy(lastError = "${blePeer.deviceName} sudah di luar jangkauan Bluetooth.") }
+                    }
+                    is BleProximityResult.BluetoothUnavailable -> {
+                        _state.update { it.copy(lastError = res.reason) }
+                    }
+                }
+            }
+        }
+
+        private fun startClientSessionSyncLoop(
+            appCtx: Context,
+            conn: ScopedPeerConnection,
+            gen: Long
+        ) {
+            sessionSyncJob?.cancel()
+            val myName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+            sessionSyncJob = companionScope.launch {
+                while (gen == smartConnectGeneration.get() && activeScopedConnection === conn) {
+                    val sync = FerroDropClient.syncSessionWithHost(
+                        peerUrl = conn.baseUrl,
+                        clientId = localClientId,
+                        deviceName = myName,
+                        transportLabel = conn.kind.label,
+                        sharedFiles = _state.value.sharedFiles,
+                        pin = conn.pin,
+                        connectionFactory = conn.connectionFactory
+                    )
+                    if (gen != smartConnectGeneration.get() || activeScopedConnection !== conn) break
+                    if (sync != null) {
+                        if (sync.disconnected) {
+                            disconnectConnectedPeer()
+                            break
+                        }
+                        _state.update { st ->
+                            val curPeer = st.connectedPeer ?: return@update st
+                            val hasNewOffer = sync.offerSeq > dismissedOfferSeq && sync.offerFilesCount > 0 && sync.offerSeq > curPeer.incomingOfferSeq
+                            val nextOfferCount = when {
+                                sync.offerSeq <= dismissedOfferSeq -> 0
+                                hasNewOffer -> sync.offerFilesCount
+                                else -> curPeer.incomingOfferCount
+                            }
+                            val nextOfferSeq = maxOf(curPeer.incomingOfferSeq, sync.offerSeq)
+                            st.copy(
+                                connectedPeer = curPeer.copy(
+                                    deviceName = sync.serverName.ifBlank { curPeer.deviceName },
+                                    files = sync.hostFiles,
+                                    incomingOfferCount = nextOfferCount,
+                                    incomingOfferSeq = nextOfferSeq
+                                )
+                            )
+                        }
+
+                        if (sync.pullFileIds.isNotEmpty()) {
+                            val queue = _state.value.sharedFiles
+                            val toSend = queue.filter { it.id in sync.pullFileIds }.map { File(it.path) }
+                            if (toSend.isNotEmpty()) {
+                                val res = FerroDropClient.sendFilesToPeer(
+                                    peerUrl = conn.baseUrl,
+                                    files = toSend,
+                                    pin = conn.pin,
+                                    connectionFactory = conn.connectionFactory
+                                ) { done, total, currentName ->
+                                    _state.update { st ->
+                                        st.copy(
+                                            connectedPeer = st.connectedPeer?.copy(
+                                                progressText = "Mengirim permintaan $done/$total: $currentName"
+                                            )
+                                        )
+                                    }
+                                }
+                                if (res is SendResult.Success) {
+                                    val sent = clientBytesSentCounter.addAndGet(res.bytesSent)
+                                    val srvSent = activeServer?.bytesSent ?: 0L
+                                    _state.update { st ->
+                                        st.copy(
+                                            bytesSent = srvSent + sent,
+                                            connectedPeer = st.connectedPeer?.copy(
+                                                progressText = "",
+                                                statusMessage = "Terkirim ${res.sentCount} file ke ${sync.serverName}"
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    delay(1_200L)
+                }
+            }
+        }
+
+        fun dismissHostOfferBanner(offerSeq: Long) {
+            dismissedOfferSeq = maxOf(dismissedOfferSeq, offerSeq)
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        incomingOfferCount = 0
+                    )
+                )
+            }
+        }
+
+        fun sendPickedUrisToConnectedPeer(context: Context, uris: List<Uri>) {
+            val appCtx = context.applicationContext
+            if (uris.isEmpty()) return
+            val conn = activeScopedConnection ?: return
+            val peer = _state.value.connectedPeer ?: return
+            if (conn.baseUrl.isBlank() || peer.isBusy) return
+            val gen = smartConnectGeneration.get()
+
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        isBusy = true,
+                        errorMessage = null,
+                        progressText = "Menyiapkan ${uris.size} file..."
+                    )
+                )
+            }
+            smartDownloadJob = companionScope.launch {
+                val prepared = resolveUrisToSharedItems(appCtx, uris)
+                if (prepared.isEmpty()) {
+                    _state.update { st ->
+                        st.copy(
+                            connectedPeer = st.connectedPeer?.copy(
+                                isBusy = false,
+                                progressText = "",
+                                errorMessage = "Gagal membaca file terpilih."
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                _state.update { prev ->
+                    val merged = mergeSharedItems(prev.sharedFiles, prepared)
+                    prev.copy(sharedFiles = merged)
+                }
+                syncServerAndNotification()
+
+                val files = prepared.map { File(it.path) }
+                val res = FerroDropClient.sendFilesToPeer(
+                    peerUrl = conn.baseUrl,
+                    files = files,
+                    pin = conn.pin,
+                    connectionFactory = conn.connectionFactory
+                ) { done, total, currentName ->
+                    if (gen != smartConnectGeneration.get()) return@sendFilesToPeer
+                    _state.update { st ->
+                        st.copy(
+                            connectedPeer = st.connectedPeer?.copy(
+                                progressText = "Mengirim $done/$total: $currentName"
+                            )
+                        )
+                    }
+                }
+                if (gen != smartConnectGeneration.get()) return@launch
+                when (res) {
+                    is SendResult.Success -> {
+                        val totalClientSent = clientBytesSentCounter.addAndGet(res.bytesSent)
+                        val serverSent = activeServer?.bytesSent ?: 0L
+                        _state.update { st ->
+                            st.copy(
+                                bytesSent = serverSent + totalClientSent,
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = null,
+                                    statusMessage = "Berhasil mengirim ${res.sentCount} file ke ${peer.deviceName}"
+                                )
+                            )
+                        }
+                    }
+                    is SendResult.PinRequired -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    needsPinPrompt = true,
+                                    errorMessage = "PIN diperlukan."
+                                )
+                            )
+                        }
+                    }
+                    is SendResult.Error -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = res.message
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        fun sendPickedUrisAsHost(context: Context, uris: List<Uri>) {
+            val appCtx = context.applicationContext
+            if (uris.isEmpty()) return
+            companionScope.launch {
+                val prepared = resolveUrisToSharedItems(appCtx, uris)
+                if (prepared.isEmpty()) return@launch
+                _state.update { prev ->
+                    val merged = mergeSharedItems(prev.sharedFiles, prepared)
+                    prev.copy(
+                        sharedFiles = merged,
+                        peerSendStatus = "${prepared.size} file siap & dikirim ke perangkat terhubung"
+                    )
+                }
+                syncServerAndNotification()
+                activeServer?.bumpHostOffer(prepared.size)
+            }
+        }
+
+        fun sendExistingQueueAsHostOffer() {
+            val count = _state.value.sharedFiles.size
+            if (count <= 0) return
+            activeServer?.bumpHostOffer(count)
+            _state.update {
+                it.copy(peerSendStatus = "Menawarkan $count file dari antrean ke perangkat terhubung")
+            }
+        }
+
+        fun requestPullFromConnectedClient(clientId: String, file: PeerRemoteFile) {
+            val queued = activeServer?.queueClientPull(clientId, file.id) == true
+            if (queued) {
+                _state.update {
+                    it.copy(peerSendStatus = "Meminta ${file.name} dari perangkat terhubung...")
+                }
+            }
+        }
+
+        fun disconnectClientFromHost(clientId: String) {
+            activeServer?.disconnectConnectedClient(clientId)
+        }
+
+        fun downloadRemoteFileForPreview(
+            context: Context,
+            file: PeerRemoteFile,
+            onReady: (String, String) -> Unit
+        ) {
+            val appCtx = context.applicationContext
+            val conn = activeScopedConnection ?: return
+            if (conn.baseUrl.isBlank()) return
+            val previewDir = File(appCtx.cacheDir, "ferrodrop_preview").apply { mkdirs() }
+            val safeName = sanitizeUploadFilename(file.name)
+            val cached = File(previewDir, "${file.id}_$safeName")
+            if (cached.exists() && cached.isFile && (file.sizeBytes <= 0L || cached.length() == file.sizeBytes)) {
+                onReady(cached.absolutePath, file.mimeType)
+                return
+            }
+            val gen = smartConnectGeneration.get()
+            _state.update { st ->
+                st.copy(
+                    connectedPeer = st.connectedPeer?.copy(
+                        isBusy = true,
+                        progressText = "Menyiapkan preview ${file.name}..."
+                    )
+                )
+            }
+            smartDownloadJob = companionScope.launch(Dispatchers.Main) {
+                val res = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val tempTargetDir = File(previewDir, file.id).apply { mkdirs() }
+                    tempTargetDir.listFiles()?.forEach { runCatching { it.delete() } }
+                    FerroDropClient.downloadFileFromPeer(
+                        peerUrl = conn.baseUrl,
+                        file = file,
+                        destDir = tempTargetDir,
+                        pin = conn.pin,
+                        connectionFactory = conn.connectionFactory
+                    )
+                }
+                if (gen != smartConnectGeneration.get()) return@launch
+                when (res) {
+                    is DownloadResult.Success -> {
+                        val saved = res.files.firstOrNull()
+                        _state.update { st ->
+                            st.copy(connectedPeer = st.connectedPeer?.copy(isBusy = false, progressText = ""))
+                        }
+                        if (saved != null) {
+                            onReady(saved.path, file.mimeType)
+                        }
+                    }
+                    is DownloadResult.PinRequired -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    needsPinPrompt = true
+                                )
+                            )
+                        }
+                    }
+                    is DownloadResult.Error -> {
+                        _state.update { st ->
+                            st.copy(
+                                connectedPeer = st.connectedPeer?.copy(
+                                    isBusy = false,
+                                    progressText = "",
+                                    errorMessage = res.message
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        fun fetchRemoteThumbnailBytes(fileId: String): ByteArray? {
+            val conn = activeScopedConnection ?: return null
+            if (conn.baseUrl.isBlank()) return null
+            val cacheKey = "remote:${conn.baseUrl}:$fileId"
+            thumbByteCache.get(cacheKey)?.let { return it }
+            val bytes = FerroDropClient.fetchThumbnailBytes(
+                peerUrl = conn.baseUrl,
+                fileId = fileId,
+                pin = conn.pin,
+                connectionFactory = conn.connectionFactory
+            )
+            if (bytes != null && bytes.isNotEmpty()) {
+                thumbByteCache.put(cacheKey, bytes)
+            }
+            return bytes
+        }
+
+        private fun resolveUrisToSharedItems(context: Context, uris: List<Uri>): List<SharedDropItem> {
+            val outDir = File(context.cacheDir, "ferrodrop_outgoing").apply { mkdirs() }
+            val resolver = context.contentResolver
+            val result = mutableListOf<SharedDropItem>()
+            for (uri in uris) {
+                val (rawName, sizeHint) = runCatching {
+                    resolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            val n = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                            val s = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                            n to s
+                        } else null
+                    }
+                }.getOrNull() ?: (null to 0L)
+
+                val displayName = sanitizeUploadFilename(
+                    rawName?.takeIf { it.isNotBlank() }
+                        ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                        ?: "file_${System.currentTimeMillis()}"
+                )
+                val targetFile = ensureUniqueFile(outDir, displayName)
+                val copiedOk = runCatching {
+                    resolver.openInputStream(uri)?.use { input ->
+                        FileOutputStream(targetFile).use { output ->
+                            val buf = ByteArray(65536)
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                output.write(buf, 0, r)
+                            }
+                        }
+                    } != null
+                }.getOrDefault(false)
+                if (copiedOk && targetFile.exists() && targetFile.length() > 0L) {
+                    val mime = resolver.getType(uri)?.takeIf { it.isNotBlank() }
+                        ?: inferMimeType(displayName)
+                    result.add(
+                        SharedDropItem(
+                            id = stableIdForPath(targetFile.absolutePath),
+                            name = displayName,
+                            path = targetFile.absolutePath,
+                            sizeBytes = if (sizeHint > 0L) sizeHint else targetFile.length(),
+                            mimeType = mime,
+                            category = inferCategoryLabel(displayName, mime)
+                        )
+                    )
+                } else {
+                    runCatching { targetFile.delete() }
+                }
+            }
+            return result
+        }
+
+        private fun buildCachedThumbnailJpeg(context: Context, item: SharedDropItem): ByteArray? {
+            val file = File(item.path)
+            if (!file.exists() || !file.isFile || !file.canRead()) return null
+            val key = "${file.absolutePath}:${file.lastModified()}"
+            thumbByteCache.get(key)?.let { return it }
+
+            val category = inferCategoryLabel(item.name, item.mimeType)
+            val generated = when (category) {
+                "Image" -> encodeImageThumbJpeg(file)
+                "Video" -> encodeVideoThumbJpeg(file)
+                else -> null
+            }
+            if (generated != null && generated.isNotEmpty()) {
+                thumbByteCache.put(key, generated)
+            }
+            return generated
+        }
+
+        private fun encodeImageThumbJpeg(file: File): ByteArray? {
+            var bmp: Bitmap? = null
+            return try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                var sample = 1
+                while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 240) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+                val out = ByteArrayOutputStream(8192)
+                bmp.compress(Bitmap.CompressFormat.JPEG, 76, out)
+                out.toByteArray()
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { bmp?.recycle() }
+            }
+        }
+
+        private fun encodeVideoThumbJpeg(file: File): ByteArray? {
+            val retriever = MediaMetadataRetriever()
+            var rawBmp: Bitmap? = null
+            var scaledBmp: Bitmap? = null
+            return try {
+                retriever.setDataSource(file.absolutePath)
+                rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(
+                        0L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        220,
+                        220
+                    )
+                } else {
+                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+                val src = rawBmp ?: return null
+                val maxDim = maxOf(src.width, src.height)
+                val finalBmp = if (maxDim > 220) {
+                    val ratio = 220f / maxDim.toFloat()
+                    scaledBmp = Bitmap.createScaledBitmap(
+                        src,
+                        (src.width * ratio).toInt().coerceAtLeast(1),
+                        (src.height * ratio).toInt().coerceAtLeast(1),
+                        true
+                    )
+                    scaledBmp!!
+                } else {
+                    src
+                }
+                val out = ByteArrayOutputStream(8192)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 74, out)
+                out.toByteArray()
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
+                runCatching { scaledBmp?.recycle() }
+                if (rawBmp !== scaledBmp) runCatching { rawBmp?.recycle() }
+            }
         }
 
         fun refreshReceivedFiles(context: Context? = appContextRef) {

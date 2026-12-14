@@ -23,6 +23,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -97,6 +98,50 @@ sealed class DownloadResult {
     data class Error(val message: String) : DownloadResult()
 }
 
+enum class PairDecision { PENDING, APPROVED, REJECTED, EXPIRED }
+
+data class PairRequestRecord(
+    val requestId: String,
+    val requesterName: String,
+    val requesterUrl: String,
+    val transportLabel: String,
+    val sessionId: String,
+    val createdAtMs: Long,
+    @Volatile var decision: PairDecision = PairDecision.PENDING,
+    @Volatile var approvedPin: String? = null,
+    @Volatile var approvedSmartQr: String? = null,
+    @Volatile var serverName: String = ""
+)
+
+data class ConnectedClientSnapshot(
+    val clientId: String,
+    val deviceName: String,
+    val transportLabel: String,
+    val sharedFiles: List<PeerRemoteFile>,
+    val pendingPullIds: List<String>,
+    val lastSeenMs: Long
+)
+
+data class SessionSyncResponse(
+    val serverName: String,
+    val hostFiles: List<PeerRemoteFile>,
+    val offerSeq: Long,
+    val offerFilesCount: Int,
+    val pullFileIds: List<String>,
+    val disconnected: Boolean
+)
+
+sealed class PairPollResult {
+    data object Pending : PairPollResult()
+    data class Approved(
+        val deviceName: String,
+        val pin: String?,
+        val smartQr: String?
+    ) : PairPollResult()
+    data class Rejected(val reason: String) : PairPollResult()
+    data class Error(val message: String) : PairPollResult()
+}
+
 sealed class HttpRangeResult {
     data object None : HttpRangeResult()
     data class Satisfiable(val start: Long, val endInclusive: Long) : HttpRangeResult() {
@@ -109,6 +154,8 @@ interface FerroDropServerListener {
     fun onActiveConnectionsChanged(count: Int) {}
     fun onBytesTransferred(totalSent: Long, totalReceived: Long) {}
     fun onFileReceived(file: ReceivedDropFile) {}
+    fun onIncomingPairRequest(request: PairRequestRecord) {}
+    fun onConnectedClientsChanged(clients: List<ConnectedClientSnapshot>) {}
     fun onServerError(message: String) {}
 }
 
@@ -117,7 +164,7 @@ interface FerroDropServerListener {
  * (Android <-> iPhone Safari / iPad / Windows / Mac / Linux / future iOS FerroDrop client).
  *
  * Uses 64 KB streaming buffers for downloads (`206 Partial Content` Range support),
- * streaming multi-file `.zip` bundles, and raw/multipart uploads with zero OOM on multi-GB files.
+ * streaming multi-file `.zip` bundles, thumbnails, pair confirmations, and bidirectional session sync.
  */
 class FerroDropServer(
     private val dropDirectory: File,
@@ -125,7 +172,8 @@ class FerroDropServer(
     private val preferredPort: Int = DEFAULT_PORT,
     initialPinEnabled: Boolean = false,
     initialPinCode: String = generatePin(),
-    private val listener: FerroDropServerListener? = null
+    private val listener: FerroDropServerListener? = null,
+    private val thumbnailProvider: ((SharedDropItem) -> ByteArray?)? = null
 ) {
 
     @Volatile
@@ -137,6 +185,12 @@ class FerroDropServer(
         private set
 
     private val sharedItems = CopyOnWriteArrayList<SharedDropItem>()
+    private val pairRequests = ConcurrentHashMap<String, PairRequestRecord>()
+    private val connectedClients = ConcurrentHashMap<String, MutableConnectedClient>()
+    private val sessionLock = Any()
+    private val hostOfferSeq = AtomicLong(0L)
+    @Volatile
+    private var hostOfferFilesCount: Int = 0
     private val uploadLock = Any()
     private val running = AtomicBoolean(false)
     private val activeConnectionsCounter = AtomicInteger(0)
@@ -185,6 +239,92 @@ class FerroDropServer(
     }
 
     fun getSharedFiles(): List<SharedDropItem> = sharedItems.toList()
+
+    fun approvePairRequest(requestId: String, smartQr: String? = null): PairRequestRecord? {
+        val rec = pairRequests[requestId] ?: return null
+        rec.approvedPin = if (pinEnabled) pinCode else null
+        rec.approvedSmartQr = smartQr
+        rec.serverName = deviceName
+        rec.decision = PairDecision.APPROVED
+        return rec
+    }
+
+    fun rejectPairRequest(requestId: String): PairRequestRecord? {
+        val rec = pairRequests[requestId] ?: return null
+        rec.decision = PairDecision.REJECTED
+        return rec
+    }
+
+    fun bumpHostOffer(filesCount: Int): Long {
+        hostOfferFilesCount = filesCount.coerceAtLeast(1)
+        return hostOfferSeq.incrementAndGet()
+    }
+
+    fun queueClientPull(clientId: String, fileId: String): Boolean {
+        synchronized(sessionLock) {
+            val client = connectedClients[clientId] ?: return false
+            if (fileId !in client.pendingPullFileIds) {
+                client.pendingPullFileIds.add(fileId)
+            }
+            notifyClientsLocked()
+            return true
+        }
+    }
+
+    fun disconnectConnectedClient(clientId: String) {
+        synchronized(sessionLock) {
+            val client = connectedClients[clientId] ?: return
+            client.disconnected = true
+            notifyClientsLocked()
+        }
+    }
+
+    fun getConnectedClientsSnapshot(): List<ConnectedClientSnapshot> {
+        synchronized(sessionLock) {
+            pruneStaleClientsLocked(System.currentTimeMillis())
+            return buildClientsSnapshotLocked()
+        }
+    }
+
+    private data class MutableConnectedClient(
+        val clientId: String,
+        var deviceName: String,
+        var transportLabel: String,
+        var sharedFiles: List<PeerRemoteFile>,
+        val pendingPullFileIds: MutableList<String>,
+        var lastSeenMs: Long,
+        var disconnected: Boolean = false
+    )
+
+    private fun pruneStaleClientsLocked(nowMs: Long) {
+        val it = connectedClients.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next().value
+            if (nowMs - e.lastSeenMs > CLIENT_STALE_TIMEOUT_MS) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun buildClientsSnapshotLocked(): List<ConnectedClientSnapshot> =
+        connectedClients.values
+            .filter { !it.disconnected }
+            .sortedBy { it.deviceName.lowercase(Locale.US) }
+            .map {
+                ConnectedClientSnapshot(
+                    clientId = it.clientId,
+                    deviceName = it.deviceName,
+                    transportLabel = it.transportLabel,
+                    sharedFiles = it.sharedFiles,
+                    pendingPullIds = it.pendingPullFileIds.toList(),
+                    lastSeenMs = it.lastSeenMs
+                )
+            }
+
+    private fun notifyClientsLocked() {
+        val snap = buildClientsSnapshotLocked()
+        listener?.onConnectedClientsChanged(snap)
+    }
 
     @Synchronized
     fun start(): Int {
@@ -345,6 +485,18 @@ class FerroDropServer(
             return false
         }
 
+        // Nearby pairing request/poll is explicitly exempt from PIN before interactive confirmation:
+        // PIN & Smart QR payload are ONLY revealed AFTER user confirms on the receiving device UI.
+        if (path == "/api/v1/pair/request" && method == "POST") {
+            handlePairRequest(req, input, output)
+            return false
+        }
+        if (path.startsWith("/api/v1/pair/status/") && (method == "GET" || method == "HEAD")) {
+            val requestId = percentDecodeUtf8(path.removePrefix("/api/v1/pair/status/").substringBefore('/'))
+            handlePairStatus(requestId, output, headOnly = method == "HEAD")
+            return false
+        }
+
         // Enforce mandatory 401 gate on all API, download, and upload routes
         if (!authorized) {
             sendUnauthorizedJson(output, headOnly = method == "HEAD")
@@ -388,6 +540,22 @@ class FerroDropServer(
                 val rawId = path.removePrefix("/download/").substringBefore('/')
                 val decodedId = percentDecodeUtf8(rawId)
                 handleDownload(decodedId, req, output, headOnly = method == "HEAD")
+                return false
+            }
+
+            (path.startsWith("/thumbnail/") || path.startsWith("/api/v1/thumbnail/")) &&
+                (method == "GET" || method == "HEAD") -> {
+                val rawId = if (path.startsWith("/api/v1/thumbnail/")) {
+                    path.removePrefix("/api/v1/thumbnail/")
+                } else {
+                    path.removePrefix("/thumbnail/")
+                }.substringBefore('/')
+                handleThumbnail(percentDecodeUtf8(rawId), output, headOnly = method == "HEAD")
+                return false
+            }
+
+            path == "/api/v1/session/sync" && method == "POST" -> {
+                handleSessionSync(req, input, output)
                 return false
             }
 
@@ -505,6 +673,204 @@ class FerroDropServer(
                 }
             }
         }
+    }
+
+    private fun readSmallRequestBodyUtf8(req: ParsedHttpRequest, input: BufferedByteStream): String {
+        val isChunked = req.headers["transfer-encoding"].orEmpty().contains("chunked", ignoreCase = true)
+        val contentLength = req.headers["content-length"]?.trim()?.toLongOrNull() ?: 0L
+        val stream = when {
+            isChunked -> ChunkedBodyStream(input)
+            contentLength > 0L -> BoundedBodyStream(input, contentLength.coerceAtMost(262_144L))
+            else -> return ""
+        }
+        val out = ByteArrayOutputStream(1024)
+        val buf = ByteArray(4096)
+        var total = 0
+        while (total < 262_144) {
+            val r = stream.read(buf, 0, minOf(buf.size, 262_144 - total))
+            if (r <= 0) break
+            out.write(buf, 0, r)
+            total += r
+        }
+        return String(out.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    private fun handlePairRequest(
+        req: ParsedHttpRequest,
+        input: BufferedByteStream,
+        output: OutputStream
+    ) {
+        val body = readSmallRequestBodyUtf8(req, input)
+        val obj = FerroJson.parseObjectOrNull(body) ?: emptyMap()
+        val now = System.currentTimeMillis()
+        pairRequests.entries.removeIf { (_, r) -> now - r.createdAtMs > PAIR_REQUEST_TTL_MS }
+
+        val requestId = (obj["requestId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: UUID.randomUUID().toString()
+        val requesterName = (obj["requesterName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Perangkat FerroDrop"
+        val requesterUrl = (obj["requesterUrl"] as? String)?.trim().orEmpty()
+        val transportLabel = (obj["transportLabel"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Wi-Fi / LAN"
+        val sessionId = (obj["sessionId"] as? String)?.trim().orEmpty()
+
+        val record = PairRequestRecord(
+            requestId = requestId,
+            requesterName = requesterName,
+            requesterUrl = requesterUrl,
+            transportLabel = transportLabel,
+            sessionId = sessionId,
+            createdAtMs = now
+        )
+        pairRequests[requestId] = record
+        listener?.onIncomingPairRequest(record)
+
+        val respJson = buildString {
+            append("{\"ok\":true,\"status\":\"PENDING\",")
+            append("\"requestId\":\"").append(escapeJson(requestId)).append("\",")
+            append("\"deviceName\":\"").append(escapeJson(deviceName)).append("\"}")
+        }.toByteArray(StandardCharsets.UTF_8)
+        sendSimpleResponse(output, 202, "Accepted", "application/json; charset=utf-8", respJson)
+    }
+
+    private fun handlePairStatus(requestId: String, output: OutputStream, headOnly: Boolean) {
+        val rec = pairRequests[requestId]
+        val now = System.currentTimeMillis()
+        val decision = when {
+            rec == null -> PairDecision.EXPIRED
+            now - rec.createdAtMs > PAIR_REQUEST_TTL_MS && rec.decision == PairDecision.PENDING -> {
+                rec.decision = PairDecision.EXPIRED
+                PairDecision.EXPIRED
+            }
+            else -> rec.decision
+        }
+        val json = buildString {
+            append('{')
+            append("\"status\":\"").append(decision.name).append('"')
+            if (rec != null) {
+                append(",\"deviceName\":\"").append(escapeJson(rec.serverName.ifBlank { deviceName })).append('"')
+            }
+            if (decision == PairDecision.APPROVED && rec != null) {
+                if (!rec.approvedPin.isNullOrBlank()) {
+                    append(",\"pin\":\"").append(escapeJson(rec.approvedPin!!)).append('"')
+                }
+                if (!rec.approvedSmartQr.isNullOrBlank()) {
+                    append(",\"smartQr\":\"").append(escapeJson(rec.approvedSmartQr!!)).append('"')
+                }
+            }
+            append('}')
+        }.toByteArray(StandardCharsets.UTF_8)
+        sendSimpleResponse(
+            output = output,
+            status = if (rec == null) 404 else 200,
+            reason = if (rec == null) "Not Found" else "OK",
+            contentType = "application/json; charset=utf-8",
+            body = json,
+            headOnly = headOnly
+        )
+    }
+
+    private fun handleThumbnail(id: String, output: OutputStream, headOnly: Boolean) {
+        val item = sharedItems.firstOrNull { it.id == id }
+        if (item == null) {
+            sendJsonError(output, 404, "Not Found", "Item not found", headOnly = headOnly)
+            return
+        }
+        val jpegBytes = runCatching { thumbnailProvider?.invoke(item) }.getOrNull()
+        if (jpegBytes == null || jpegBytes.isEmpty()) {
+            sendJsonError(output, 404, "Not Found", "Thumbnail unavailable", headOnly = headOnly)
+            return
+        }
+        sendSimpleResponse(
+            output = output,
+            status = 200,
+            reason = "OK",
+            contentType = "image/jpeg",
+            body = jpegBytes,
+            extraHeaders = listOf("Cache-Control: private, max-age=300"),
+            headOnly = headOnly
+        )
+    }
+
+    private fun handleSessionSync(
+        req: ParsedHttpRequest,
+        input: BufferedByteStream,
+        output: OutputStream
+    ) {
+        val body = readSmallRequestBodyUtf8(req, input)
+        val obj = FerroJson.parseObjectOrNull(body) ?: emptyMap()
+        val now = System.currentTimeMillis()
+        val clientId = (obj["clientId"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: UUID.randomUUID().toString()
+        val clientName = (obj["deviceName"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "FerroDrop Peer"
+        val transportLabel = (obj["transportLabel"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "Wi-Fi / LAN"
+        val clientFiles = parseRemoteFilesList(obj["sharedFiles"])
+
+        val pullToDispatch: List<String>
+        val wasDisconnected: Boolean
+        synchronized(sessionLock) {
+            pruneStaleClientsLocked(now)
+            val existing = connectedClients[clientId]
+            if (existing == null) {
+                connectedClients[clientId] = MutableConnectedClient(
+                    clientId = clientId,
+                    deviceName = clientName,
+                    transportLabel = transportLabel,
+                    sharedFiles = clientFiles,
+                    pendingPullFileIds = mutableListOf(),
+                    lastSeenMs = now
+                )
+                pullToDispatch = emptyList()
+                wasDisconnected = false
+            } else {
+                existing.deviceName = clientName
+                existing.transportLabel = transportLabel
+                existing.sharedFiles = clientFiles
+                existing.lastSeenMs = now
+                pullToDispatch = existing.pendingPullFileIds.toList()
+                existing.pendingPullFileIds.clear()
+                wasDisconnected = existing.disconnected
+                if (wasDisconnected) {
+                    connectedClients.remove(clientId)
+                }
+            }
+            notifyClientsLocked()
+        }
+
+        val items = currentAccessibleItems()
+        val json = buildString(512) {
+            append('{')
+            append("\"serverName\":\"").append(escapeJson(deviceName)).append("\",")
+            append("\"offerSeq\":").append(hostOfferSeq.get()).append(',')
+            append("\"offerFilesCount\":").append(hostOfferFilesCount).append(',')
+            append("\"disconnected\":").append(wasDisconnected).append(',')
+            append("\"pullFileIds\":[")
+            pullToDispatch.forEachIndexed { idx, pid ->
+                if (idx > 0) append(',')
+                append('"').append(escapeJson(pid)).append('"')
+            }
+            append("],\"hostFiles\":[")
+            items.forEachIndexed { idx, item ->
+                if (idx > 0) append(',')
+                append('{')
+                append("\"id\":\"").append(escapeJson(item.id)).append("\",")
+                append("\"name\":\"").append(escapeJson(item.name)).append("\",")
+                append("\"size\":").append(item.sizeBytes).append(',')
+                append("\"mimeType\":\"").append(escapeJson(item.mimeType)).append('"')
+                append('}')
+            }
+            append("]}")
+        }.toByteArray(StandardCharsets.UTF_8)
+        sendSimpleResponse(
+            output = output,
+            status = 200,
+            reason = "OK",
+            contentType = "application/json; charset=utf-8",
+            body = json,
+            extraHeaders = listOf("Cache-Control: no-store")
+        )
     }
 
     private fun streamFileRange(
@@ -1251,6 +1617,8 @@ class FerroDropServer(
         private const val MAX_HEADER_BYTES = 65536
         private const val PROGRESS_NOTIFY_THRESHOLD_BYTES = 262144L
         private const val MAX_FILENAME_LENGTH = 200
+        private const val PAIR_REQUEST_TTL_MS = 60_000L
+        private const val CLIENT_STALE_TIMEOUT_MS = 14_000L
 
         private val secureRandom = SecureRandom()
 
@@ -1636,7 +2004,217 @@ object FerroDropClient {
             HeadProbeResult.Authorized, is HeadProbeResult.Unreachable -> null
         }
     }
+
+    fun fetchThumbnailBytes(
+        peerUrl: String,
+        fileId: String,
+        pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 3_000
+    ): ByteArray? {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank() || fileId.isBlank()) return null
+        val clamped = timeoutMs.coerceIn(MIN_TIMEOUT_MS, 10_000)
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/thumbnail/${percentEncodeSegment(fileId)}"), connectionFactory).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = clamped
+                readTimeout = clamped
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+            }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                runCatching { conn.errorStream?.close() }
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun sendPairRequest(
+        peerUrl: String,
+        requestId: String,
+        requesterName: String,
+        requesterUrl: String = "",
+        transportLabel: String = "Wi-Fi LAN",
+        sessionId: String = "",
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 4_000
+    ): Boolean {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) return false
+        val bodyBytes = buildString {
+            append('{')
+            append("\"requestId\":\"").append(escapeJson(requestId)).append("\",")
+            append("\"requesterName\":\"").append(escapeJson(requesterName)).append("\",")
+            append("\"requesterUrl\":\"").append(escapeJson(requesterUrl)).append("\",")
+            append("\"transportLabel\":\"").append(escapeJson(transportLabel)).append("\",")
+            append("\"sessionId\":\"").append(escapeJson(sessionId)).append('"')
+            append('}')
+        }.toByteArray(StandardCharsets.UTF_8)
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/pair/request"), connectionFactory).apply {
+                requestMethod = "POST"
+                doOutput = true
+                useCaches = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Connection", "close")
+                setFixedLengthStreamingMode(bodyBytes.size)
+            }
+            conn.outputStream.use { it.write(bodyBytes) }
+            conn.responseCode in 200..299
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun pollPairStatus(
+        peerUrl: String,
+        requestId: String,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 3_000
+    ): PairPollResult {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank() || requestId.isBlank()) {
+            return PairPollResult.Error("Parameter pair status tidak valid")
+        }
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/pair/status/${percentEncodeSegment(requestId)}"), connectionFactory).apply {
+                requestMethod = "GET"
+                useCaches = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Connection", "close")
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code == 404) return PairPollResult.Rejected("Permintaan koneksi kedaluwarsa")
+            if (code !in 200..299) return PairPollResult.Error("HTTP $code")
+            val obj = FerroJson.parseObjectOrNull(text) ?: return PairPollResult.Error("Respons tidak valid")
+            when ((obj["status"] as? String).orEmpty().uppercase(Locale.US)) {
+                "APPROVED" -> PairPollResult.Approved(
+                    deviceName = (obj["deviceName"] as? String)?.takeIf { it.isNotBlank() } ?: "FerroDrop Peer",
+                    pin = (obj["pin"] as? String)?.takeIf { it.isNotBlank() },
+                    smartQr = (obj["smartQr"] as? String)?.takeIf { it.isNotBlank() }
+                )
+                "REJECTED" -> PairPollResult.Rejected("Perangkat tujuan menolak permintaan koneksi.")
+                "EXPIRED" -> PairPollResult.Rejected("Konfirmasi koneksi melewati batas waktu.")
+                else -> PairPollResult.Pending
+            }
+        } catch (t: Throwable) {
+            PairPollResult.Error(t.message ?: "Gagal mengecek status konfirmasi")
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun syncSessionWithHost(
+        peerUrl: String,
+        clientId: String,
+        deviceName: String,
+        transportLabel: String,
+        sharedFiles: List<SharedDropItem>,
+        pin: String? = null,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 3_500
+    ): SessionSyncResponse? {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank()) return null
+        val bodyBytes = buildString(512) {
+            append('{')
+            append("\"clientId\":\"").append(escapeJson(clientId)).append("\",")
+            append("\"deviceName\":\"").append(escapeJson(deviceName)).append("\",")
+            append("\"transportLabel\":\"").append(escapeJson(transportLabel)).append("\",")
+            append("\"sharedFiles\":[")
+            sharedFiles.forEachIndexed { idx, item ->
+                if (idx > 0) append(',')
+                append('{')
+                append("\"id\":\"").append(escapeJson(item.id)).append("\",")
+                append("\"name\":\"").append(escapeJson(item.name)).append("\",")
+                append("\"size\":").append(item.sizeBytes).append(',')
+                append("\"mimeType\":\"").append(escapeJson(item.mimeType)).append('"')
+                append('}')
+            }
+            append("]}")
+        }.toByteArray(StandardCharsets.UTF_8)
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConn(URL("$baseUrl/api/v1/session/sync"), connectionFactory).apply {
+                requestMethod = "POST"
+                doOutput = true
+                useCaches = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Connection", "close")
+                if (!pin.isNullOrBlank()) {
+                    setRequestProperty("X-Ferro-Pin", pin.trim())
+                }
+                setFixedLengthStreamingMode(bodyBytes.size)
+            }
+            conn.outputStream.use { it.write(bodyBytes) }
+            if (conn.responseCode !in 200..299) {
+                runCatching { conn.errorStream?.close() }
+                return null
+            }
+            val text = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            val obj = FerroJson.parseObjectOrNull(text) ?: return null
+            val pullIds = (obj["pullFileIds"] as? List<*>).orEmpty()
+                .mapNotNull { it as? String }
+                .filter { it.isNotBlank() }
+            SessionSyncResponse(
+                serverName = (obj["serverName"] as? String)?.takeIf { it.isNotBlank() } ?: "FerroDrop Peer",
+                hostFiles = parseRemoteFilesList(obj["hostFiles"]),
+                offerSeq = (obj["offerSeq"] as? Number)?.toLong() ?: 0L,
+                offerFilesCount = (obj["offerFilesCount"] as? Number)?.toInt() ?: 0,
+                pullFileIds = pullIds,
+                disconnected = (obj["disconnected"] as? Boolean) ?: false
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
 }
+
+private fun parseRemoteFilesList(raw: Any?): List<PeerRemoteFile> =
+    (raw as? List<*>).orEmpty().mapNotNull { entry ->
+        @Suppress("UNCHECKED_CAST")
+        val obj = entry as? Map<String, Any?> ?: return@mapNotNull null
+        val id = (obj["id"] as? String)?.trim().orEmpty()
+        val name = (obj["name"] as? String)?.trim().orEmpty()
+        if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
+        val sizeBytes = (obj["size"] as? Number)?.toLong()
+            ?: (obj["sizeBytes"] as? Number)?.toLong()
+            ?: 0L
+        val mime = (obj["mimeType"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            ?: inferMimeType(name)
+        PeerRemoteFile(
+            id = id,
+            name = name,
+            sizeBytes = sizeBytes.coerceAtLeast(0L),
+            mimeType = mime
+        )
+    }
 
 /**
  * Strictly sanitizes an incoming upload filename against path traversal, NUL/control bytes,

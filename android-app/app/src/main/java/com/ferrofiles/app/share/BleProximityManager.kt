@@ -34,6 +34,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -51,31 +54,53 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 sealed class BleReply {
-    data class Hotspot(val ssid: String, val password: String, val url: String) : BleReply()
-    data class Lan(val url: String) : BleReply()
+    data class Hotspot(
+        val ssid: String,
+        val password: String,
+        val url: String,
+        val pin: String? = null
+    ) : BleReply()
+    data class Lan(val url: String, val pin: String? = null) : BleReply()
+    data class Info(val deviceName: String, val sessionId: String, val lanUrl: String = "") : BleReply()
     data object Busy : BleReply()
     data class Error(val message: String) : BleReply()
     data class Unknown(val raw: String) : BleReply()
 }
 
 sealed class BleHotspotResponse {
-    data class Hotspot(val ssid: String, val password: String, val url: String) : BleHotspotResponse()
-    data class Lan(val url: String) : BleHotspotResponse()
+    data class Hotspot(
+        val ssid: String,
+        val password: String,
+        val url: String,
+        val approvedPin: String? = null
+    ) : BleHotspotResponse()
+    data class Lan(val url: String, val approvedPin: String? = null) : BleHotspotResponse()
+    data class Info(val deviceName: String, val sessionId: String, val lanUrl: String = "") : BleHotspotResponse()
     data object Busy : BleHotspotResponse()
     data class Error(val message: String) : BleHotspotResponse()
 }
+
+data class NearbyBleDevice(
+    val address: String,
+    val deviceName: String,
+    val rssi: Int,
+    val sessionIdHint: String? = null,
+    val lanUrlHint: String? = null
+)
 
 sealed class BleProximityResult {
     data class NearbyHotspot(
         val ssid: String,
         val password: String,
         val url: String,
-        val rssi: Int
+        val rssi: Int,
+        val approvedPin: String? = null
     ) : BleProximityResult()
 
     data class NearbyLan(
         val url: String,
-        val rssi: Int
+        val rssi: Int,
+        val approvedPin: String? = null
     ) : BleProximityResult()
 
     data class NearbyButHotspotFailed(
@@ -91,52 +116,77 @@ interface BleControlHandler {
     fun onRequestHotspot(): BleHotspotResponse
     fun onRequestTunnel(): BleHotspotResponse = BleHotspotResponse.Error("Tunnel internet belum aktif")
     fun onStatusRequest(): BleHotspotResponse = BleHotspotResponse.Busy
+    fun onProbeInfo(): BleHotspotResponse = BleHotspotResponse.Busy
+    fun onPairRequest(requesterName: String): BleHotspotResponse =
+        BleHotspotResponse.Error("Permintaan konfirmasi tidak didukung.")
     fun onAdvertisingStarted() {}
     fun onAdvertisingFailed(reason: String) {}
 }
 
 /**
- * Pure JVM helper: builds `"<VERB>:<sessionId>"` UTF-8 command bytes for GATT control.
+ * Pure JVM helper: builds `"<VERB>:<sessionId>"` (or `"<VERB>:<sessionId>:<arg>"`) UTF-8 bytes.
  */
-fun buildBleCommand(verb: String, sessionId: String): ByteArray {
+fun buildBleCommand(verb: String, sessionId: String, arg: String = ""): ByteArray {
     val cleanVerb = verb.trim()
     val cleanSid = sessionId.trim()
-    return "$cleanVerb:$cleanSid".toByteArray(StandardCharsets.UTF_8)
+    val cleanArg = arg.trim().take(80)
+    val line = if (cleanArg.isEmpty()) "$cleanVerb:$cleanSid" else "$cleanVerb:$cleanSid:$cleanArg"
+    return line.toByteArray(StandardCharsets.UTF_8)
+}
+
+/**
+ * Pure JVM helper: parses `"<VERB>:<sessionId>"` or `"<VERB>:<sessionId>:<arg>"`
+ * and validates [expectedSessionId] in constant time (`MessageDigest.isEqual`).
+ */
+fun parseBleCommandWithArg(raw: ByteArray, expectedSessionId: String): Pair<String, String>? {
+    if (raw.isEmpty() || expectedSessionId.isEmpty()) return null
+    val text = String(raw, StandardCharsets.UTF_8).trimEnd('\u0000')
+    val firstColon = text.indexOf(':')
+    if (firstColon <= 0) return null
+
+    val verb = text.substring(0, firstColon).trim()
+    if (verb.isEmpty() || !verb.all { it.isLetterOrDigit() || it == '_' }) return null
+
+    val rest = text.substring(firstColon + 1)
+    val secondColon = rest.indexOf(':')
+    val providedSid = if (secondColon >= 0) rest.substring(0, secondColon) else rest
+    val arg = if (secondColon >= 0) rest.substring(secondColon + 1).trim() else ""
+
+    val match = MessageDigest.isEqual(
+        providedSid.toByteArray(StandardCharsets.UTF_8),
+        expectedSessionId.toByteArray(StandardCharsets.UTF_8)
+    )
+    return if (match) verb to arg else null
 }
 
 /**
  * Pure JVM helper: parses `"<VERB>:<sessionId>"` and returns the verb ONLY when
  * [expectedSessionId] matches in constant time (`MessageDigest.isEqual`).
  */
-fun parseBleCommand(raw: ByteArray, expectedSessionId: String): String? {
-    if (raw.isEmpty() || expectedSessionId.isEmpty()) return null
-    val text = String(raw, StandardCharsets.UTF_8).trimEnd('\u0000')
-    val colonIdx = text.indexOf(':')
-    if (colonIdx <= 0) return null
+fun parseBleCommand(raw: ByteArray, expectedSessionId: String): String? =
+    parseBleCommandWithArg(raw, expectedSessionId)?.first
 
-    val verb = text.substring(0, colonIdx).trim()
-    if (verb.isEmpty() || !verb.all { it.isLetterOrDigit() || it == '_' }) return null
-
-    val providedSid = text.substring(colonIdx + 1)
-    val match = MessageDigest.isEqual(
-        providedSid.toByteArray(StandardCharsets.UTF_8),
-        expectedSessionId.toByteArray(StandardCharsets.UTF_8)
-    )
-    return if (match) verb else null
+fun isBleProbeCommand(raw: ByteArray): Boolean {
+    if (raw.isEmpty()) return false
+    val text = String(raw, StandardCharsets.UTF_8).trimEnd('\u0000').trim()
+    return text == BleProximityManager.VERB_PROBE || text.startsWith("${BleProximityManager.VERB_PROBE}:")
 }
 
 /**
- * Pure JVM helper: encodes BLE GATT reply lines (`HOTSPOT|<ssid>|<pass>|<url>`,
- * `LAN|<url>`, `BUSY`, `ERR|<msg>`), escaping `\` and `|` safely.
+ * Pure JVM helper: encodes BLE GATT reply lines (`HOTSPOT|<ssid>|<pass>|<url>[|<pin>]`,
+ * `LAN|<url>[|<pin>]`, `INFO|<name>|<sid>[|<lanUrl>]`, `BUSY`, `ERR|<msg>`), escaping `\` and `|`.
  */
 fun encodeBleReply(
     status: String,
     a: String = "",
     b: String = "",
-    c: String = ""
+    c: String = "",
+    d: String = ""
 ): String {
     val tag = status.trim().uppercase()
     return when {
+        d.isNotEmpty() ->
+            "$tag|${escapeBlePipeField(a)}|${escapeBlePipeField(b)}|${escapeBlePipeField(c)}|${escapeBlePipeField(d)}"
         tag == "HOTSPOT" || c.isNotEmpty() ->
             "$tag|${escapeBlePipeField(a)}|${escapeBlePipeField(b)}|${escapeBlePipeField(c)}"
         b.isNotEmpty() ->
@@ -158,14 +208,30 @@ fun decodeBleReply(raw: String): BleReply {
     return when (parts.firstOrNull()?.uppercase()) {
         "HOTSPOT" -> {
             if (parts.size >= 4) {
-                BleReply.Hotspot(ssid = parts[1], password = parts[2], url = parts[3])
+                BleReply.Hotspot(
+                    ssid = parts[1],
+                    password = parts[2],
+                    url = parts[3],
+                    pin = parts.getOrNull(4)?.takeIf { it.isNotBlank() }
+                )
             } else {
                 BleReply.Unknown(raw)
             }
         }
         "LAN" -> {
             val url = parts.getOrNull(1).orEmpty()
-            if (url.isNotBlank()) BleReply.Lan(url) else BleReply.Unknown(raw)
+            val pin = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+            if (url.isNotBlank()) BleReply.Lan(url, pin) else BleReply.Unknown(raw)
+        }
+        "INFO" -> {
+            val name = parts.getOrNull(1).orEmpty()
+            val sid = parts.getOrNull(2).orEmpty()
+            val lan = parts.getOrNull(3).orEmpty()
+            if (name.isNotBlank() || sid.isNotBlank()) {
+                BleReply.Info(deviceName = name, sessionId = sid, lanUrl = lan)
+            } else {
+                BleReply.Unknown(raw)
+            }
         }
         "BUSY" -> BleReply.Busy
         "ERR" -> BleReply.Error(parts.getOrNull(1).orEmpty().ifBlank { "Kesalahan perangkat pengirim" })
@@ -581,13 +647,15 @@ class BleProximityManager {
         handler: BleControlHandler,
         generation: Long
     ) {
-        val verb = parseBleCommand(payload, expectedSessionId)
-        if (verb == null) {
+        val isProbe = isBleProbeCommand(payload)
+        val parsed = if (isProbe) (VERB_PROBE to "") else parseBleCommandWithArg(payload, expectedSessionId)
+        if (parsed == null) {
             val errBytes = encodeBleReply("ERR", "SESSION_MISMATCH").toByteArray(StandardCharsets.UTF_8)
             latestReplyBytes.set(errBytes)
             notifyDeviceIfSubscribed(device, errBytes, generation)
             return
         }
+        val (verb, arg) = parsed
 
         latestReplyBytes.set(encodeBleReply("BUSY").toByteArray(StandardCharsets.UTF_8))
         val exec = synchronized(lock) {
@@ -600,7 +668,9 @@ class BleProximityManager {
 
             val response = runCatching {
                 when (verb) {
+                    VERB_PROBE -> handler.onProbeInfo()
                     VERB_REQ_HOTSPOT -> handler.onRequestHotspot()
+                    VERB_REQ_PAIR -> handler.onPairRequest(arg.ifBlank { "Perangkat Sekitar" })
                     VERB_REQ_TUNNEL -> handler.onRequestTunnel()
                     VERB_STATUS -> handler.onStatusRequest()
                     else -> BleHotspotResponse.Error("Perintah tidak didukung")
@@ -610,14 +680,26 @@ class BleProximityManager {
             }
 
             val encoded = when (response) {
-                is BleHotspotResponse.Hotspot ->
-                    encodeBleReply("HOTSPOT", response.ssid, response.password, response.url)
-                is BleHotspotResponse.Lan ->
-                    encodeBleReply("LAN", response.url)
-                is BleHotspotResponse.Busy ->
-                    encodeBleReply("BUSY")
-                is BleHotspotResponse.Error ->
-                    encodeBleReply("ERR", response.message)
+                is BleHotspotResponse.Hotspot -> encodeBleReply(
+                    status = "HOTSPOT",
+                    a = response.ssid,
+                    b = response.password,
+                    c = response.url,
+                    d = response.approvedPin.orEmpty()
+                )
+                is BleHotspotResponse.Lan -> encodeBleReply(
+                    status = "LAN",
+                    a = response.url,
+                    b = response.approvedPin.orEmpty()
+                )
+                is BleHotspotResponse.Info -> encodeBleReply(
+                    status = "INFO",
+                    a = response.deviceName,
+                    b = response.sessionId,
+                    c = response.lanUrl
+                )
+                is BleHotspotResponse.Busy -> encodeBleReply("BUSY")
+                is BleHotspotResponse.Error -> encodeBleReply("ERR", response.message)
             }
             val replyBytes = encoded.toByteArray(StandardCharsets.UTF_8)
             latestReplyBytes.set(replyBytes)
@@ -698,22 +780,24 @@ class BleProximityManager {
         const val MAX_SERVICE_DATA_BYTES = 8
         const val VERB_REQ_HOTSPOT = "REQ_HOTSPOT"
         const val VERB_REQ_TUNNEL = "REQ_TUNNEL"
+        const val VERB_REQ_PAIR = "REQ_PAIR"
         const val VERB_STATUS = "STATUS"
+        const val VERB_PROBE = "PROBE"
 
         private const val REQUESTED_MTU = 247
         private const val GATT_POLL_INTERVAL_MS = 350L
 
         @JvmStatic
-        fun buildBleCommand(verb: String, sessionId: String): ByteArray =
-            com.ferrofiles.app.share.buildBleCommand(verb, sessionId)
+        fun buildBleCommand(verb: String, sessionId: String, arg: String = ""): ByteArray =
+            com.ferrofiles.app.share.buildBleCommand(verb, sessionId, arg)
 
         @JvmStatic
         fun parseBleCommand(raw: ByteArray, expectedSessionId: String): String? =
             com.ferrofiles.app.share.parseBleCommand(raw, expectedSessionId)
 
         @JvmStatic
-        fun encodeBleReply(status: String, a: String = "", b: String = "", c: String = ""): String =
-            com.ferrofiles.app.share.encodeBleReply(status, a, b, c)
+        fun encodeBleReply(status: String, a: String = "", b: String = "", c: String = "", d: String = ""): String =
+            com.ferrofiles.app.share.encodeBleReply(status, a, b, c, d)
 
         @JvmStatic
         fun decodeBleReply(raw: String): BleReply =
@@ -795,35 +879,176 @@ class BleProximityManager {
             val cleanSid = sessionId.trim()
             if (cleanSid.isEmpty()) return BleProximityResult.NotNearby
 
+            val scanner = getReadyLeScanner(appCtx)
+                ?: return unavailableReason(appCtx)
+
+            val match = scanForSessionBeacon(scanner, cleanSid, scanTimeoutMs.coerceAtLeast(800L))
+                ?: return BleProximityResult.NotNearby
+
+            return sendConnectionCommandWithRetry(
+                context = appCtx,
+                device = match.device,
+                rssi = match.rssi,
+                commandBytes = buildBleCommand(VERB_REQ_HOTSPOT, cleanSid),
+                gattTimeoutMs = gattTimeoutMs.coerceAtLeast(3_000L)
+            )
+        }
+
+        /**
+         * Passively discovers nearby FerroDrop phones via BLE `SERVICE_UUID` and resolves their
+         * display name, active `sessionId`, and optional LAN URL via fast GATT `PROBE` calls.
+         */
+        @SuppressLint("MissingPermission")
+        suspend fun scanNearbyFerroDevices(
+            context: Context,
+            scanDurationMs: Long = 2_400L
+        ): List<NearbyBleDevice> {
+            val appCtx = context.applicationContext
+            val scanner = getReadyLeScanner(appCtx) ?: return emptyList()
+            val serviceParcelUuid = ParcelUuid(SERVICE_UUID)
+            val discovered = ConcurrentHashMap<String, Pair<ScanMatch, String?>>()
+
+            val callback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                    val res = result ?: return
+                    val dev = res.device ?: return
+                    val rawData = res.scanRecord?.getServiceData(serviceParcelUuid)
+                    val sidHint = rawData?.let { bytes ->
+                        runCatching { String(bytes, StandardCharsets.UTF_8).trimEnd('\u0000').trim() }
+                            .getOrNull()
+                            ?.takeIf { it.isNotEmpty() }
+                    }
+                    val prev = discovered[dev.address]
+                    if (prev == null || (prev.second == null && sidHint != null)) {
+                        discovered[dev.address] = ScanMatch(dev, res.rssi) to sidHint
+                    }
+                }
+
+                override fun onBatchScanResults(results: MutableList<ScanResult>?) {
+                    results?.forEach { onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, it) }
+                }
+            }
+
+            val filters = listOf(ScanFilter.Builder().setServiceUuid(serviceParcelUuid).build())
+            val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+            try {
+                scanner.startScan(filters, settings, callback)
+                delay(scanDurationMs.coerceIn(800L, 6_000L))
+            } catch (_: Throwable) {
+                return emptyList()
+            } finally {
+                withContext(NonCancellable) {
+                    runCatching { scanner.stopScan(callback) }
+                }
+            }
+
+            if (discovered.isEmpty()) return emptyList()
+
+            return coroutineScope {
+                discovered.values.take(6).map { (match, sidHint) ->
+                    async(Dispatchers.IO) {
+                        val infoReply = queryReplyOverGatt(
+                            context = appCtx,
+                            device = match.device,
+                            commandBytes = buildBleCommand(VERB_PROBE, "0"),
+                            gattTimeoutMs = 2_200L
+                        ) as? BleReply.Info
+                        val fallbackName = runCatching { match.device.name }.getOrNull()?.takeIf { it.isNotBlank() }
+                            ?: "Perangkat FerroDrop"
+                        NearbyBleDevice(
+                            address = match.device.address,
+                            deviceName = infoReply?.deviceName?.ifBlank { fallbackName } ?: fallbackName,
+                            rssi = match.rssi,
+                            sessionIdHint = infoReply?.sessionId?.ifBlank { sidHint.orEmpty() } ?: sidHint,
+                            lanUrlHint = infoReply?.lanUrl?.takeIf { it.isNotBlank() }
+                        )
+                    }
+                }.awaitAll().sortedByDescending { it.rssi }
+            }
+        }
+
+        /**
+         * Requests interactive confirmation on a discovered nearby BLE peer (`REQ_PAIR:<sid>:<caller>`).
+         * Waits up to [gattTimeoutMs] (default 35s) for the other phone's user to Accept or Decline.
+         */
+        @SuppressLint("MissingPermission")
+        suspend fun requestPairOverBle(
+            context: Context,
+            deviceAddress: String,
+            sessionId: String,
+            requesterName: String,
+            gattTimeoutMs: Long = 35_000L
+        ): BleProximityResult {
+            val appCtx = context.applicationContext
             if (!hasScannerBlePermissions(appCtx)) {
-                return BleProximityResult.BluetoothUnavailable("Izin pemindaian Bluetooth belum diberikan.")
+                return BleProximityResult.BluetoothUnavailable("Izin Bluetooth belum diberikan.")
             }
             val btManager = appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
             val adapter = btManager?.adapter
             if (adapter == null || !runCatching { adapter.isEnabled }.getOrDefault(false)) {
                 return BleProximityResult.BluetoothUnavailable("Bluetooth sedang nonaktif.")
             }
-            val scanner = runCatching { adapter.bluetoothLeScanner }.getOrNull()
-                ?: return BleProximityResult.BluetoothUnavailable("Pemindai BLE tidak tersedia.")
-
-            val match = scanForSessionBeacon(scanner, cleanSid, scanTimeoutMs.coerceAtLeast(800L))
+            val device = runCatching { adapter.getRemoteDevice(deviceAddress) }.getOrNull()
                 ?: return BleProximityResult.NotNearby
-
-            val perAttemptTimeout = gattTimeoutMs.coerceAtLeast(3_000L)
-            val first = queryHotspotOverGatt(
+            val cleanSid = sessionId.trim()
+            if (cleanSid.isEmpty()) {
+                return BleProximityResult.NearbyButHotspotFailed("Sesi perangkat tujuan belum siap.", -99)
+            }
+            return sendConnectionCommandWithRetry(
                 context = appCtx,
-                match = match,
-                sessionId = cleanSid,
-                gattTimeoutMs = perAttemptTimeout
+                device = device,
+                rssi = -60,
+                commandBytes = buildBleCommand(VERB_REQ_PAIR, cleanSid, requesterName),
+                gattTimeoutMs = gattTimeoutMs.coerceAtLeast(5_000L)
             )
+        }
+
+        private fun getReadyLeScanner(context: Context): BluetoothLeScanner? {
+            if (!hasScannerBlePermissions(context)) return null
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager ?: return null
+            val adapter = btManager.adapter ?: return null
+            if (!runCatching { adapter.isEnabled }.getOrDefault(false)) return null
+            return runCatching { adapter.bluetoothLeScanner }.getOrNull()
+        }
+
+        private fun unavailableReason(context: Context): BleProximityResult.BluetoothUnavailable =
+            if (!hasScannerBlePermissions(context)) {
+                BleProximityResult.BluetoothUnavailable("Izin pemindaian Bluetooth belum diberikan.")
+            } else {
+                BleProximityResult.BluetoothUnavailable("Bluetooth sedang nonaktif.")
+            }
+
+        private suspend fun sendConnectionCommandWithRetry(
+            context: Context,
+            device: BluetoothDevice,
+            rssi: Int,
+            commandBytes: ByteArray,
+            gattTimeoutMs: Long
+        ): BleProximityResult {
+            fun interpret(reply: BleReply?): BleProximityResult = when (reply) {
+                is BleReply.Hotspot -> {
+                    if (reply.ssid.isNotBlank()) {
+                        BleProximityResult.NearbyHotspot(
+                            ssid = reply.ssid,
+                            password = reply.password,
+                            url = reply.url,
+                            rssi = rssi,
+                            approvedPin = reply.pin
+                        )
+                    } else {
+                        BleProximityResult.NearbyButHotspotFailed("Kredensial hotspot dari pengirim kosong.", rssi)
+                    }
+                }
+                is BleReply.Lan -> BleProximityResult.NearbyLan(reply.url, rssi, reply.pin)
+                is BleReply.Error -> BleProximityResult.NearbyButHotspotFailed(reply.message, rssi)
+                is BleReply.Info, is BleReply.Busy, is BleReply.Unknown, null ->
+                    BleProximityResult.NearbyButHotspotFailed("Timeout menunggu respons via BLE.", rssi)
+            }
+
+            val first = interpret(queryReplyOverGatt(context, device, commandBytes, gattTimeoutMs))
             if (first is BleProximityResult.NearbyButHotspotFailed && shouldRetryBleGatt(first.reason)) {
                 delay(350L)
-                return queryHotspotOverGatt(
-                    context = appCtx,
-                    match = match,
-                    sessionId = cleanSid,
-                    gattTimeoutMs = perAttemptTimeout
-                )
+                return interpret(queryReplyOverGatt(context, device, commandBytes, gattTimeoutMs))
             }
             return first
         }
@@ -901,14 +1126,14 @@ class BleProximityManager {
         }
 
         @SuppressLint("MissingPermission")
-        private suspend fun queryHotspotOverGatt(
+        private suspend fun queryReplyOverGatt(
             context: Context,
-            match: ScanMatch,
-            sessionId: String,
+            device: BluetoothDevice,
+            commandBytes: ByteArray,
             gattTimeoutMs: Long
-        ): BleProximityResult {
+        ): BleReply? {
             val gattRef = AtomicReference<BluetoothGatt?>(null)
-            val resultDeferred = CompletableDeferred<BleProximityResult>()
+            val resultDeferred = CompletableDeferred<BleReply?>()
             val controlCharRef = AtomicReference<BluetoothGattCharacteristic?>(null)
             val discoveryStarted = AtomicBoolean(false)
             val commandAttempted = AtomicBoolean(false)
@@ -918,59 +1143,20 @@ class BleProximityManager {
             fun handleReplyBytes(bytes: ByteArray?) {
                 if (bytes == null || bytes.isEmpty() || !commandAttempted.get()) return
                 when (val reply = decodeBleReply(bytes)) {
-                    is BleReply.Hotspot -> {
-                        if (reply.ssid.isNotBlank()) {
-                            resultDeferred.complete(
-                                BleProximityResult.NearbyHotspot(
-                                    ssid = reply.ssid,
-                                    password = reply.password,
-                                    url = reply.url,
-                                    rssi = match.rssi
-                                )
-                            )
-                        } else {
-                            resultDeferred.complete(
-                                BleProximityResult.NearbyButHotspotFailed(
-                                    reason = "Kredensial hotspot dari pengirim kosong.",
-                                    rssi = match.rssi
-                                )
-                            )
-                        }
-                    }
-                    is BleReply.Lan -> {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyLan(url = reply.url, rssi = match.rssi)
-                        )
-                    }
-                    is BleReply.Error -> {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyButHotspotFailed(
-                                reason = reply.message,
-                                rssi = match.rssi
-                            )
-                        )
-                    }
-                    is BleReply.Busy, is BleReply.Unknown -> {
-                        // Keep polling/waiting for final hotspot credentials
-                    }
+                    is BleReply.Busy, is BleReply.Unknown -> Unit
+                    else -> resultDeferred.complete(reply)
                 }
             }
 
-            fun sendHotspotCommand(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
+            fun sendCommand(gatt: BluetoothGatt, char: BluetoothGattCharacteristic) {
                 if (!commandAttempted.compareAndSet(false, true)) return
-                val cmdBytes = buildBleCommand(VERB_REQ_HOTSPOT, sessionId)
                 opInFlight.set(true)
                 val dispatched = runCatching {
-                    writeCharacteristicCompat(gatt, char, cmdBytes)
+                    writeCharacteristicCompat(gatt, char, commandBytes)
                 }.getOrDefault(false)
                 if (!dispatched) {
                     opInFlight.set(false)
-                    resultDeferred.complete(
-                        BleProximityResult.NearbyButHotspotFailed(
-                            reason = "Gagal mengirim permintaan hotspot via GATT.",
-                            rssi = match.rssi
-                        )
-                    )
+                    resultDeferred.complete(BleReply.Error("Gagal mengirim permintaan via GATT."))
                 }
             }
 
@@ -980,22 +1166,12 @@ class BleProximityManager {
                         val mtuRequested = runCatching { gatt.requestMtu(REQUESTED_MTU) }.getOrDefault(false)
                         if (!mtuRequested && discoveryStarted.compareAndSet(false, true)) {
                             if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
-                                resultDeferred.complete(
-                                    BleProximityResult.NearbyButHotspotFailed(
-                                        reason = "Gagal memulai discovery layanan GATT.",
-                                        rssi = match.rssi
-                                    )
-                                )
+                                resultDeferred.complete(BleReply.Error("Gagal memulai discovery layanan GATT."))
                             }
                         }
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
                         if (!resultDeferred.isCompleted) {
-                            resultDeferred.complete(
-                                BleProximityResult.NearbyButHotspotFailed(
-                                    reason = "Koneksi BLE GATT terputus (status $status).",
-                                    rssi = match.rssi
-                                )
-                            )
+                            resultDeferred.complete(BleReply.Error("Koneksi BLE GATT terputus (status $status)."))
                         }
                     }
                 }
@@ -1003,34 +1179,19 @@ class BleProximityManager {
                 override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
                     if (discoveryStarted.compareAndSet(false, true)) {
                         if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
-                            resultDeferred.complete(
-                                BleProximityResult.NearbyButHotspotFailed(
-                                    reason = "Gagal menemukan layanan GATT.",
-                                    rssi = match.rssi
-                                )
-                            )
+                            resultDeferred.complete(BleReply.Error("Gagal menemukan layanan GATT."))
                         }
                     }
                 }
 
                 override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
                     if (status != BluetoothGatt.GATT_SUCCESS) {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyButHotspotFailed(
-                                reason = "Discovery layanan BLE gagal (status $status).",
-                                rssi = match.rssi
-                            )
-                        )
+                        resultDeferred.complete(BleReply.Error("Discovery layanan BLE gagal (status $status)."))
                         return
                     }
                     val char = gatt.getService(SERVICE_UUID)?.getCharacteristic(CONTROL_CHAR_UUID)
                     if (char == null) {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyButHotspotFailed(
-                                reason = "Karakteristik kontrol FerroDrop tidak tersedia.",
-                                rssi = match.rssi
-                            )
-                        )
+                        resultDeferred.complete(BleReply.Error("Karakteristik kontrol FerroDrop tidak tersedia."))
                         return
                     }
                     controlCharRef.set(char)
@@ -1047,10 +1208,10 @@ class BleProximityManager {
                         }.getOrDefault(false)
                         if (!wroteDesc) {
                             opInFlight.set(false)
-                            sendHotspotCommand(gatt, char)
+                            sendCommand(gatt, char)
                         }
                     } else {
-                        sendHotspotCommand(gatt, char)
+                        sendCommand(gatt, char)
                     }
                 }
 
@@ -1061,7 +1222,7 @@ class BleProximityManager {
                 ) {
                     opInFlight.set(false)
                     controlCharRef.get()?.let { char ->
-                        sendHotspotCommand(gatt, char)
+                        sendCommand(gatt, char)
                     }
                 }
 
@@ -1072,12 +1233,7 @@ class BleProximityManager {
                 ) {
                     opInFlight.set(false)
                     if (status != BluetoothGatt.GATT_SUCCESS) {
-                        resultDeferred.complete(
-                            BleProximityResult.NearbyButHotspotFailed(
-                                reason = "Perintah BLE ditolak (status $status).",
-                                rssi = match.rssi
-                            )
-                        )
+                        resultDeferred.complete(BleReply.Error("Perintah BLE ditolak (status $status)."))
                     } else {
                         commandAcked.set(true)
                     }
@@ -1127,18 +1283,12 @@ class BleProximityManager {
             }
 
             return try {
-                val gatt = match.device.connectGatt(
+                val gatt = device.connectGatt(
                     context,
                     false,
                     gattCallback,
                     BluetoothDevice.TRANSPORT_LE
-                )
-                if (gatt == null) {
-                    return BleProximityResult.NearbyButHotspotFailed(
-                        reason = "Tidak dapat memulai koneksi BLE GATT.",
-                        rssi = match.rssi
-                    )
-                }
+                ) ?: return BleReply.Error("Tidak dapat memulai koneksi BLE GATT.")
                 gattRef.set(gatt)
 
                 withTimeoutOrNull(gattTimeoutMs) {
@@ -1177,19 +1327,13 @@ class BleProximityManager {
                             poller.cancel()
                         }
                     }
-                } ?: BleProximityResult.NearbyButHotspotFailed(
-                    reason = "Timeout menunggu respons Hotspot via BLE.",
-                    rssi = match.rssi
-                )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: SecurityException) {
-                BleProximityResult.BluetoothUnavailable("Izin Bluetooth connect ditolak.")
+                BleReply.Error("Izin Bluetooth connect ditolak.")
             } catch (t: Throwable) {
-                BleProximityResult.NearbyButHotspotFailed(
-                    reason = t.localizedMessage ?: "Kegagalan BLE GATT.",
-                    rssi = match.rssi
-                )
+                BleReply.Error(t.localizedMessage ?: "Kegagalan BLE GATT.")
             } finally {
                 withContext(NonCancellable) {
                     val g = gattRef.getAndSet(null)

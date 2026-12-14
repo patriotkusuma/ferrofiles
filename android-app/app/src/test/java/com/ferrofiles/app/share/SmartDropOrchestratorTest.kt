@@ -468,4 +468,112 @@ class SmartDropOrchestratorTest {
         assertEquals(liveUrl, (outcome as SmartConnectOutcome.Connected).connection.baseUrl)
         outcome.connection.close()
     }
+
+    @Test
+    fun bidirectionalSessionPairConfirmationThumbnailsAndBlePair_workEndToEnd() {
+        val sampleFile = File(shareDir, "photo.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val expectedThumb = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42, 0xFF.toByte(), 0xD9.toByte())
+        val pairRequests = mutableListOf<PairRequestRecord>()
+
+        val server = FerroDropServer(
+            dropDirectory = dropDir,
+            deviceName = "SamsungHost",
+            preferredPort = 0,
+            initialPinEnabled = true,
+            initialPinCode = "9182",
+            listener = object : FerroDropServerListener {
+                override fun onIncomingPairRequest(request: PairRequestRecord) {
+                    pairRequests.add(request)
+                }
+            },
+            thumbnailProvider = { item ->
+                if (item.id == "img-1") expectedThumb else null
+            }
+        )
+        activeServer = server
+        val item = SharedDropItem("img-1", sampleFile.name, sampleFile.absolutePath, sampleFile.length())
+        server.setSharedFiles(listOf(item))
+        val port = server.start()
+        val baseUrl = "http://127.0.0.1:$port"
+
+        // 1. Thumbnail endpoint obeys PIN gate and streams JPEG bytes when authorized
+        assertNull(FerroDropClient.fetchThumbnailBytes(baseUrl, "img-1", pin = null))
+        assertArrayEquals(expectedThumb, FerroDropClient.fetchThumbnailBytes(baseUrl, "img-1", pin = "9182"))
+        assertNull(FerroDropClient.fetchThumbnailBytes(baseUrl, "missing-id", pin = "9182"))
+
+        // 2. Interactive Pair Request stays PENDING without leaking PIN until host approves
+        assertTrue(
+            FerroDropClient.sendPairRequest(
+                peerUrl = baseUrl,
+                requestId = "req-1",
+                requesterName = "PocoM3",
+                transportLabel = "Wi-Fi LAN"
+            )
+        )
+        assertEquals(1, pairRequests.size)
+        assertEquals("PocoM3", pairRequests[0].requesterName)
+        assertTrue(FerroDropClient.pollPairStatus(baseUrl, "req-1") is PairPollResult.Pending)
+
+        server.approvePairRequest("req-1", "FERRODROP1:{}")
+        val approved = FerroDropClient.pollPairStatus(baseUrl, "req-1")
+        assertTrue(approved is PairPollResult.Approved)
+        assertEquals("9182", (approved as PairPollResult.Approved).pin)
+        assertEquals("SamsungHost", approved.deviceName)
+
+        // Rejected pair request never reveals PIN
+        assertTrue(FerroDropClient.sendPairRequest(baseUrl, "req-2", "Stranger"))
+        server.rejectPairRequest("req-2")
+        assertTrue(FerroDropClient.pollPairStatus(baseUrl, "req-2") is PairPollResult.Rejected)
+
+        // 3. Bidirectional session sync exchanges client files, host offers, and pull requests
+        val clientShared = SharedDropItem("cli-1", "clip.mp4", sampleFile.absolutePath, 1024L, "video/mp4", "Video")
+        val sync1 = FerroDropClient.syncSessionWithHost(
+            peerUrl = baseUrl,
+            clientId = "client-uuid-1",
+            deviceName = "PocoM3",
+            transportLabel = "Hotspot Luring",
+            sharedFiles = listOf(clientShared),
+            pin = "9182"
+        )
+        assertEquals("SamsungHost", sync1?.serverName)
+        assertEquals(1, sync1?.hostFiles?.size)
+        assertTrue(sync1?.pullFileIds?.isEmpty() == true)
+
+        val clients = server.getConnectedClientsSnapshot()
+        assertEquals(1, clients.size)
+        assertEquals("PocoM3", clients[0].deviceName)
+        assertEquals("clip.mp4", clients[0].sharedFiles.single().name)
+
+        // Host offers new files + requests client's clip.mp4
+        server.bumpHostOffer(3)
+        assertTrue(server.queueClientPull("client-uuid-1", "cli-1"))
+        val sync2 = FerroDropClient.syncSessionWithHost(
+            peerUrl = baseUrl,
+            clientId = "client-uuid-1",
+            deviceName = "PocoM3",
+            transportLabel = "Hotspot Luring",
+            sharedFiles = listOf(clientShared),
+            pin = "9182"
+        )
+        assertEquals(3, sync2?.offerFilesCount)
+        assertTrue((sync2?.offerSeq ?: 0L) >= 1L)
+        assertEquals(listOf("cli-1"), sync2?.pullFileIds)
+
+        // 4. BLE REQ_PAIR + INFO + PIN-bearing HOTSPOT codec preserves constant-time sessionId check
+        val pairCmd = buildBleCommand(BleProximityManager.VERB_REQ_PAIR, "abcd1234", "Samsung A35")
+        assertEquals("REQ_PAIR" to "Samsung A35", parseBleCommandWithArg(pairCmd, "abcd1234"))
+        assertNull(parseBleCommandWithArg(pairCmd, "abcd1235"))
+        assertTrue(isBleProbeCommand(buildBleCommand(BleProximityManager.VERB_PROBE, "0")))
+
+        val infoEncoded = encodeBleReply("INFO", "Samsung A35", "abcd1234", "http://192.168.0.5:8765")
+        assertEquals(
+            BleReply.Info("Samsung A35", "abcd1234", "http://192.168.0.5:8765"),
+            decodeBleReply(infoEncoded)
+        )
+        val hotspotWithPin = encodeBleReply("HOTSPOT", "AndroidShare_9", "pw", "http://10.122.9.160:8765", "9182")
+        assertEquals(
+            BleReply.Hotspot("AndroidShare_9", "pw", "http://10.122.9.160:8765", pin = "9182"),
+            decodeBleReply(hotspotWithPin)
+        )
+    }
 }

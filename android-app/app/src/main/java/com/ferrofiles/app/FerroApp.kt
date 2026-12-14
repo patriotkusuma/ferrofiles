@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
@@ -95,6 +96,9 @@ import com.ferrofiles.app.security.BiometricHelper
 import com.ferrofiles.app.security.VaultKeyManager
 import com.ferrofiles.app.service.ArchiveWorkService
 import com.ferrofiles.app.service.FerroDropService
+import com.ferrofiles.app.share.inferCategoryLabel
+import com.ferrofiles.app.share.inferMimeType
+import java.io.File
 import com.ferrofiles.app.ui.archive.ArchiveViewerScreen
 import com.ferrofiles.app.ui.cleaner.CleanerScreen
 import com.ferrofiles.app.ui.components.FerroGlassCard
@@ -148,23 +152,28 @@ fun FerroApp(
     var isMiniPlayerPlaying by remember { mutableStateOf(false) }
 
     val archiveJobState by ArchiveWorkService.jobState.collectAsState()
+    val ferroDropState by FerroDropService.state.collectAsState()
+
+    val openLocalFileEntry: (FerroFileEntry) -> Unit = { entry ->
+        when {
+            isArchiveFile(entry) -> activeArchiveEntry = entry
+            entry.category == FileCategory.IMAGE ||
+                entry.category == FileCategory.VIDEO ||
+                entry.category == FileCategory.AUDIO -> {
+                if (entry.category == FileCategory.AUDIO) {
+                    miniPlayerTrack = entry
+                    isMiniPlayerPlaying = true
+                }
+                activeMediaQueue = listOf(entry)
+                activeMediaIndex = 0
+            }
+            else -> activeDocEntry = entry
+        }
+    }
 
     LaunchedEffect(incomingViewEntry) {
         val incoming = incomingViewEntry ?: return@LaunchedEffect
-        when {
-            isArchiveFile(incoming) -> activeArchiveEntry = incoming
-            incoming.category == FileCategory.IMAGE ||
-                incoming.category == FileCategory.VIDEO ||
-                incoming.category == FileCategory.AUDIO -> {
-                if (incoming.category == FileCategory.AUDIO) {
-                    miniPlayerTrack = incoming
-                    isMiniPlayerPlaying = true
-                }
-                activeMediaQueue = listOf(incoming)
-                activeMediaIndex = 0
-            }
-            else -> activeDocEntry = incoming
-        }
+        openLocalFileEntry(incoming)
         onConsumeIncomingView()
     }
 
@@ -902,6 +911,56 @@ fun FerroApp(
             }
         }
 
+        if (showFerroDropScreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {}
+            ) {
+                FerroDropScreen(
+                    onBack = { showFerroDropScreen = false },
+                    onPickMoreFiles = {
+                        showFerroDropScreen = false
+                        isFerroDropPickMode = true
+                        selectedTab = 0
+                    },
+                    onOpenReceivedFolder = { dir ->
+                        showFerroDropScreen = false
+                        isFerroDropPickMode = false
+                        selectedTab = 0
+                        explorerNavRequest = dir to ++navCounter
+                    },
+                    onPreviewLocalFile = { filePath, rawMime ->
+                        val f = File(filePath)
+                        if (f.exists() && f.isFile) {
+                            val resolvedMime = rawMime.ifBlank { inferMimeType(f.name) }
+                            val cat = when (inferCategoryLabel(f.name, resolvedMime)) {
+                                "Image" -> FileCategory.IMAGE
+                                "Video" -> FileCategory.VIDEO
+                                "Audio" -> FileCategory.AUDIO
+                                "APK" -> FileCategory.APK
+                                "Archive" -> FileCategory.ARCHIVE
+                                else -> FileCategory.DOCUMENT
+                            }
+                            openLocalFileEntry(
+                                FerroFileEntry(
+                                    id = f.absolutePath.hashCode().toLong(),
+                                    name = f.name,
+                                    path = f.absolutePath,
+                                    isDirectory = false,
+                                    sizeBytes = f.length(),
+                                    mtimeEpochSec = f.lastModified() / 1000L,
+                                    mimeType = resolvedMime,
+                                    category = cat,
+                                    extension = f.extension
+                                )
+                            )
+                        }
+                    }
+                )
+            }
+        }
+
         val archiveEntry = activeArchiveEntry
         if (archiveEntry != null) {
             Box(
@@ -948,27 +1007,61 @@ fun FerroApp(
             }
         }
 
-        if (showFerroDropScreen) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {}
-            ) {
-                FerroDropScreen(
-                    onBack = { showFerroDropScreen = false },
-                    onPickMoreFiles = {
-                        showFerroDropScreen = false
-                        isFerroDropPickMode = true
-                        selectedTab = 0
-                    },
-                    onOpenReceivedFolder = { dir ->
-                        showFerroDropScreen = false
-                        isFerroDropPickMode = false
-                        selectedTab = 0
-                        explorerNavRequest = dir to ++navCounter
+        val incomingPair = ferroDropState.incomingPairRequest
+        if (incomingPair != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    FerroDropService.respondToIncomingPairRequest(context, accept = false)
+                },
+                containerColor = tokens.dialogSurface,
+                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.WifiTethering,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                title = {
+                    Text(
+                        text = "Permintaan Terhubung",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "${incomingPair.requesterName} ingin terhubung melalui ${incomingPair.transportLabel} untuk saling mengirim dan menerima file.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Text(
+                            text = "Setujui jika perangkat tersebut memang milik Anda atau rekan di dekat Anda.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                )
-            }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            FerroDropService.respondToIncomingPairRequest(context, accept = true)
+                            showFerroDropScreen = true
+                        }
+                    ) {
+                        Text("Terima & Hubungkan")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            FerroDropService.respondToIncomingPairRequest(context, accept = false)
+                        }
+                    ) {
+                        Text("Tolak", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            )
         }
     }
 }
