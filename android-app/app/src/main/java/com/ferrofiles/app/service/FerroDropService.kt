@@ -302,10 +302,7 @@ class FerroDropService : Service() {
             }
 
             override fun onIncomingPairRequest(request: PairRequestRecord) {
-                val expectedSid = _state.value.smartSessionId
-                if (expectedSid.isNotBlank() && request.sessionId == expectedSid) {
-                    // Self or matching QR probe is skipped only if explicitly marked self; normal LAN peer prompts user
-                }
+                Log.d("FerroDrop", "Incoming HTTP pair request id=${request.requestId} from=${request.requesterName}")
                 _state.update {
                     it.copy(
                         incomingPairRequest = IncomingPairRequestUiState(
@@ -315,6 +312,13 @@ class FerroDropService : Service() {
                             isBle = false
                         )
                     )
+                }
+            }
+
+            override fun onPairRequestCancelled(requestId: String) {
+                Log.d("FerroDrop", "Incoming pair cancelled/expired id=$requestId")
+                _state.update { cur ->
+                    if (cur.incomingPairRequest?.id == requestId) cur.copy(incomingPairRequest = null) else cur
                 }
             }
 
@@ -1813,7 +1817,7 @@ class FerroDropService : Service() {
                             )
                         )
                     }
-                    val responded = runCatching { holder.latch.await(30, TimeUnit.SECONDS) }.getOrDefault(false)
+                    val responded = runCatching { holder.latch.await(90, TimeUnit.SECONDS) }.getOrDefault(false)
                     if (pendingBlePair?.id == holder.id) {
                         pendingBlePair = null
                         _state.update { cur ->
@@ -2880,11 +2884,23 @@ class FerroDropService : Service() {
             }
         }
 
+        @Volatile
+        private var outgoingPairTargetUrl: String = ""
+        @Volatile
+        private var outgoingPairRequestId: String = ""
+
         fun cancelOutgoingPair() {
+            val urlToCancel = outgoingPairTargetUrl
+            val reqToCancel = outgoingPairRequestId
+            outgoingPairTargetUrl = ""
+            outgoingPairRequestId = ""
             outgoingPairGeneration.incrementAndGet()
             outgoingPairJob?.cancel()
             outgoingPairJob = null
             _state.update { it.copy(outgoingPairStep = "") }
+            if (urlToCancel.isNotBlank() && reqToCancel.isNotBlank()) {
+                companionScope.launch { FerroDropClient.sendPairCancel(urlToCancel, reqToCancel) }
+            }
         }
 
         fun initiatePairWithLanPeer(context: Context, peer: FerroDropPeer) {
@@ -2894,10 +2910,13 @@ class FerroDropService : Service() {
             outgoingPairJob?.cancel()
             val reqId = "pair-${UUID.randomUUID()}"
             val callerName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device"
+            outgoingPairTargetUrl = peer.url
+            outgoingPairRequestId = reqId
 
+            Log.d("FerroDrop", "Initiating HTTP pair reqId=$reqId to=${peer.url} name=${peer.displayName}")
             _state.update {
                 it.copy(
-                    outgoingPairStep = "Menunggu konfirmasi di ${peer.displayName}...",
+                    outgoingPairStep = "Menunggu konfirmasi di ${peer.displayName} (90d)...",
                     lastError = null
                 )
             }
@@ -2912,6 +2931,9 @@ class FerroDropService : Service() {
                 )
                 if (pairGen != outgoingPairGeneration.get()) return@launch
                 if (!sent) {
+                    outgoingPairTargetUrl = ""
+                    outgoingPairRequestId = ""
+                    Log.w("FerroDrop", "sendPairRequest failed to=${peer.url}")
                     _state.update {
                         it.copy(
                             outgoingPairStep = "",
@@ -2921,10 +2943,21 @@ class FerroDropService : Service() {
                     return@launch
                 }
 
-                repeat(60) {
+                var consecutiveErrors = 0
+                val maxAttempts = 180 // 90 seconds (180 x 500ms)
+                for (attempt in 0 until maxAttempts) {
                     if (pairGen != outgoingPairGeneration.get()) return@launch
+                    if (attempt % 2 == 0) {
+                        val remSec = ((maxAttempts - attempt) * 500L / 1000L).coerceAtLeast(1L)
+                        _state.update {
+                            it.copy(outgoingPairStep = "Menunggu konfirmasi di ${peer.displayName} (${remSec}d)...")
+                        }
+                    }
                     when (val poll = FerroDropClient.pollPairStatus(peer.url, reqId)) {
                         is PairPollResult.Approved -> {
+                            Log.d("FerroDrop", "Pair APPROVED reqId=$reqId dev=${poll.deviceName}")
+                            outgoingPairTargetUrl = ""
+                            outgoingPairRequestId = ""
                             _state.update { it.copy(outgoingPairStep = "") }
                             val connGen = smartConnectGeneration.incrementAndGet()
                             smartConnectJob?.cancel()
@@ -2941,20 +2974,37 @@ class FerroDropService : Service() {
                             return@launch
                         }
                         is PairPollResult.Rejected -> {
+                            Log.w("FerroDrop", "Pair REJECTED reqId=$reqId reason=${poll.reason}")
+                            outgoingPairTargetUrl = ""
+                            outgoingPairRequestId = ""
                             _state.update { it.copy(outgoingPairStep = "", lastError = poll.reason) }
                             return@launch
                         }
                         is PairPollResult.Error -> {
-                            _state.update { it.copy(outgoingPairStep = "", lastError = poll.message) }
-                            return@launch
+                            consecutiveErrors++
+                            Log.w("FerroDrop", "Pair poll transient error ($consecutiveErrors): ${poll.message}")
+                            if (consecutiveErrors >= 6) {
+                                outgoingPairTargetUrl = ""
+                                outgoingPairRequestId = ""
+                                _state.update { it.copy(outgoingPairStep = "", lastError = poll.message) }
+                                return@launch
+                            }
+                            delay(500)
                         }
-                        PairPollResult.Pending -> delay(500)
+                        PairPollResult.Pending -> {
+                            consecutiveErrors = 0
+                            delay(500)
+                        }
                     }
                 }
+                outgoingPairTargetUrl = ""
+                outgoingPairRequestId = ""
+                Log.w("FerroDrop", "Pair poll timed out reqId=$reqId after 90s")
+                FerroDropClient.sendPairCancel(peer.url, reqId)
                 _state.update {
                     it.copy(
                         outgoingPairStep = "",
-                        lastError = "Konfirmasi di ${peer.displayName} melewati batas waktu."
+                        lastError = "Konfirmasi di ${peer.displayName} melewati batas waktu (90 detik)."
                     )
                 }
             }

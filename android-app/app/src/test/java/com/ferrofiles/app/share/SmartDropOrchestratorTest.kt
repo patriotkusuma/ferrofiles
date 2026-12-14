@@ -474,6 +474,7 @@ class SmartDropOrchestratorTest {
         val sampleFile = File(shareDir, "photo.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
         val expectedThumb = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0x42, 0xFF.toByte(), 0xD9.toByte())
         val pairRequests = mutableListOf<PairRequestRecord>()
+        val cancelledIds = mutableListOf<String>()
 
         val server = FerroDropServer(
             dropDirectory = dropDir,
@@ -484,6 +485,10 @@ class SmartDropOrchestratorTest {
             listener = object : FerroDropServerListener {
                 override fun onIncomingPairRequest(request: PairRequestRecord) {
                     pairRequests.add(request)
+                }
+
+                override fun onPairRequestCancelled(requestId: String) {
+                    cancelledIds.add(requestId)
                 }
             },
             thumbnailProvider = { item ->
@@ -524,6 +529,13 @@ class SmartDropOrchestratorTest {
         assertTrue(FerroDropClient.sendPairRequest(baseUrl, "req-2", "Stranger"))
         server.rejectPairRequest("req-2")
         assertTrue(FerroDropClient.pollPairStatus(baseUrl, "req-2") is PairPollResult.Rejected)
+
+        // Cancelled pair request notifies listener and expires cleanly
+        assertTrue(FerroDropClient.sendPairRequest(baseUrl, "req-cancel", "Caller"))
+        FerroDropClient.sendPairCancel(baseUrl, "req-cancel")
+        val cancelPoll = FerroDropClient.pollPairStatus(baseUrl, "req-cancel")
+        assertTrue(cancelPoll is PairPollResult.Rejected)
+        assertEquals(listOf("req-cancel"), cancelledIds)
 
         // 3. Bidirectional session sync exchanges client files, host offers, and pull requests
         val clientShared = SharedDropItem("cli-1", "clip.mp4", sampleFile.absolutePath, 1024L, "video/mp4", "Video")

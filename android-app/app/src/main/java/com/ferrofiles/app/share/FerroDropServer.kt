@@ -155,6 +155,7 @@ interface FerroDropServerListener {
     fun onBytesTransferred(totalSent: Long, totalReceived: Long) {}
     fun onFileReceived(file: ReceivedDropFile) {}
     fun onIncomingPairRequest(request: PairRequestRecord) {}
+    fun onPairRequestCancelled(requestId: String) {}
     fun onConnectedClientsChanged(clients: List<ConnectedClientSnapshot>) {}
     fun onServerError(message: String) {}
 }
@@ -253,6 +254,14 @@ class FerroDropServer(
         val rec = pairRequests[requestId] ?: return null
         rec.decision = PairDecision.REJECTED
         return rec
+    }
+
+    fun cancelPairRequest(requestId: String) {
+        val rec = pairRequests[requestId]
+        if (rec != null && rec.decision == PairDecision.PENDING) {
+            rec.decision = PairDecision.EXPIRED
+        }
+        listener?.onPairRequestCancelled(requestId)
     }
 
     fun bumpHostOffer(filesCount: Int): Long {
@@ -494,6 +503,14 @@ class FerroDropServer(
         if (path.startsWith("/api/v1/pair/status/") && (method == "GET" || method == "HEAD")) {
             val requestId = percentDecodeUtf8(path.removePrefix("/api/v1/pair/status/").substringBefore('/'))
             handlePairStatus(requestId, output, headOnly = method == "HEAD")
+            return false
+        }
+        if (path.startsWith("/api/v1/pair/cancel/") && method == "POST") {
+            val requestId = percentDecodeUtf8(path.removePrefix("/api/v1/pair/cancel/").substringBefore('/'))
+            drainRequestBodyQuietly(req, input)
+            cancelPairRequest(requestId)
+            val ack = """{"ok":true}""".toByteArray(StandardCharsets.UTF_8)
+            sendSimpleResponse(output, 200, "OK", "application/json; charset=utf-8", ack)
             return false
         }
 
@@ -1617,7 +1634,7 @@ class FerroDropServer(
         private const val MAX_HEADER_BYTES = 65536
         private const val PROGRESS_NOTIFY_THRESHOLD_BYTES = 262144L
         private const val MAX_FILENAME_LENGTH = 200
-        private const val PAIR_REQUEST_TTL_MS = 60_000L
+        private const val PAIR_REQUEST_TTL_MS = 120_000L
         private const val CLIENT_STALE_TIMEOUT_MS = 14_000L
 
         private val secureRandom = SecureRandom()
@@ -2120,6 +2137,35 @@ object FerroDropClient {
             }
         } catch (t: Throwable) {
             PairPollResult.Error(t.message ?: "Gagal mengecek status konfirmasi")
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    fun sendPairCancel(
+        peerUrl: String,
+        requestId: String,
+        connectionFactory: ((URL) -> HttpURLConnection)? = null,
+        timeoutMs: Int = 2_000
+    ) {
+        val baseUrl = peerUrl.trim().trimEnd('/')
+        if (baseUrl.isBlank() || requestId.isBlank()) return
+        var conn: HttpURLConnection? = null
+        try {
+            conn = openConn(URL("$baseUrl/api/v1/pair/cancel/${percentEncodeSegment(requestId)}"), connectionFactory).apply {
+                requestMethod = "POST"
+                doOutput = true
+                useCaches = false
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Connection", "close")
+                setFixedLengthStreamingMode(2)
+            }
+            conn.outputStream.use { it.write("{}".toByteArray(StandardCharsets.UTF_8)) }
+            runCatching { conn.responseCode }
+        } catch (_: Throwable) {
+            // Best-effort cancel notification
         } finally {
             runCatching { conn?.disconnect() }
         }

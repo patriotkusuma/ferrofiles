@@ -185,11 +185,18 @@ fun FerroDropScreen(
         FerroDropService.ensureNearbyPresenceReady(context)
     }
 
-    LaunchedEffect(state.smartConnectStep, state.outgoingPairStep, state.connectedPeer?.isBusy) {
+    LaunchedEffect(
+        state.smartConnectStep,
+        state.outgoingPairStep,
+        state.incomingPairRequest,
+        state.connectedPeer?.isBusy
+    ) {
         while (true) {
             delay(8_500L)
             if (state.smartConnectStep.isBlank() &&
                 state.outgoingPairStep.isBlank() &&
+                state.incomingPairRequest == null &&
+                state.connectedClients.isEmpty() &&
                 state.connectedPeer?.isBusy != true
             ) {
                 FerroDropService.scanNearbyBleOnce(context)

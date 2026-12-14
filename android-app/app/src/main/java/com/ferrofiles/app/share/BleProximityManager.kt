@@ -969,7 +969,7 @@ class BleProximityManager {
 
         /**
          * Requests interactive confirmation on a discovered nearby BLE peer (`REQ_PAIR:<sid>:<caller>`).
-         * Waits up to [gattTimeoutMs] (default 35s) for the other phone's user to Accept or Decline.
+         * Waits up to [gattTimeoutMs] (default 95s) for the other phone's user to Accept or Decline.
          */
         @SuppressLint("MissingPermission")
         suspend fun requestPairOverBle(
@@ -977,7 +977,7 @@ class BleProximityManager {
             deviceAddress: String,
             sessionId: String,
             requesterName: String,
-            gattTimeoutMs: Long = 35_000L
+            gattTimeoutMs: Long = 95_000L
         ): BleProximityResult {
             val appCtx = context.applicationContext
             if (!hasScannerBlePermissions(appCtx)) {
