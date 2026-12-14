@@ -1,24 +1,24 @@
 export const CANVAS_WIDTH = 1080;
 export const CANVAS_HEIGHT = 1920;
 export const FPS = 30;
-export const TOTAL_FRAMES = 1470; // 49.00s
+export const TOTAL_FRAMES = 1500; // 50.00s
 
 export const SCENE_WINDOWS = {
   intro: {start: 0, duration: 264},
   explorer: {start: 254, duration: 262},
-  gallery: {start: 506, duration: 277},
-  toolsCleaner: {start: 773, duration: 260},
-  storageShare: {start: 1023, duration: 274},
-  outro: {start: 1287, duration: 183},
+  gallery: {start: 506, duration: 248},
+  toolsCleaner: {start: 744, duration: 260},
+  storageShare: {start: 994, duration: 342},
+  outro: {start: 1326, duration: 174},
 } as const;
 
 export const VO_TRACKS = [
   {file: 'audio/vo_1.mp3', from: 10, durationInFrames: 250},
   {file: 'audio/vo_2.mp3', from: 266, durationInFrames: 245},
-  {file: 'audio/vo_3.mp3', from: 518, durationInFrames: 260},
-  {file: 'audio/vo_4.mp3', from: 785, durationInFrames: 243},
-  {file: 'audio/vo_5.mp3', from: 1035, durationInFrames: 257},
-  {file: 'audio/vo_6.mp3', from: 1299, durationInFrames: 104},
+  {file: 'audio/vo_3.mp3', from: 518, durationInFrames: 231},
+  {file: 'audio/vo_4.mp3', from: 756, durationInFrames: 243},
+  {file: 'audio/vo_5.mp3', from: 1006, durationInFrames: 324},
+  {file: 'audio/vo_6.mp3', from: 1338, durationInFrames: 104},
 ] as const;
 
 export const FONT_SANS = "'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif";

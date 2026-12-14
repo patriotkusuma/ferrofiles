@@ -106,9 +106,56 @@ export const PipIcon: React.FC<IconProps> = ({size = 18, color = 'currentColor'}
   </svg>
 );
 
-export const WhatsAppIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
+export const ZoomInIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <circle cx="10.5" cy="10.5" r="6.5" stroke={color} strokeWidth={2.2} />
+    <path
+      d="M10.5 7.5v6M7.5 10.5h6M15.4 15.4 20 20"
+      stroke={color}
+      strokeWidth={2.2}
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+export const SparkleAutoIcon: React.FC<IconProps> = ({size = 20, color = 'currentColor'}) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill={color}>
-    <path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38a9.87 9.87 0 0 0 4.74 1.2h.01c5.46 0 9.91-4.45 9.91-9.91 0-2.65-1.03-5.14-2.9-7.01A9.82 9.82 0 0 0 12.04 2Zm5.8 14.12c-.24.68-1.42 1.3-1.97 1.38-.51.08-1.16.11-1.87-.11-.43-.14-.98-.32-1.69-.63-2.97-1.28-4.91-4.29-5.06-4.49-.15-.2-1.21-1.61-1.21-3.07 0-1.46.76-2.18 1.03-2.48.27-.3.59-.37.79-.37.2 0 .39.01.56.01.18 0 .42-.07.66.5.24.59.83 2.02.9 2.17.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.38-.45.51-.15.15-.3.31-.13.61.17.3.76 1.26 1.63 2.04 1.12 1 2.06 1.31 2.36 1.46.3.15.47.12.64-.07.17-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.73.82 2.03.97.3.15.49.22.56.34.07.12.07.7-.17 1.38Z" />
+    <path d="M11 2 13.4 8.6 20 11l-6.6 2.4L11 20l-2.4-6.6L2 11l6.6-2.4L11 2Zm8 12 1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14Z" />
+  </svg>
+);
+
+export const BluetoothIcon: React.FC<IconProps> = ({size = 16, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <path
+      d="m6.5 6.5 11 11L12 22V2l5.5 4.5-11 11"
+      stroke={color}
+      strokeWidth={2.1}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+export const HotspotIcon: React.FC<IconProps> = ({size = 16, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <circle cx="12" cy="13" r="2" fill={color} />
+    <path
+      d="M8.5 16.5a5 5 0 0 1 7-7m-9.9 9.9a9 9 0 0 1 12.8-12.8M15.5 16.5a5 5 0 0 0-7-7"
+      stroke={color}
+      strokeWidth={2}
+      strokeLinecap="round"
+    />
+  </svg>
+);
+
+export const GlobeIcon: React.FC<IconProps> = ({size = 16, color = 'currentColor'}) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <circle cx="12" cy="12" r="9" stroke={color} strokeWidth={2} />
+    <path
+      d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"
+      stroke={color}
+      strokeWidth={1.8}
+    />
   </svg>
 );
 

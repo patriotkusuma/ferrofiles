@@ -39,7 +39,7 @@ export const FerroFilesShowcase: React.FC = () => {
     <FerroStage>
       {/* Background Music with Dynamic VO Ducking */}
       <Audio
-        src={staticFile('audio/bgm_49s.mp3')}
+        src={staticFile('audio/bgm_50s.mp3')}
         volume={(f) => getBgmVolume(f)}
       />
 

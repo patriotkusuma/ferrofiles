@@ -7,7 +7,7 @@ import {EASE_OUT, reveal, SceneEnvelope} from './components/Motion';
 const HIGHLIGHTS = [
   'Rust Core + FTS5',
   'Compress & Convert',
-  'FerroDrop QR • iOS/PC',
+  'Smart Auto Share QR',
   '4 Live Themes',
 ];
 

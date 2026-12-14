@@ -2,11 +2,15 @@ import React from 'react';
 import {interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
 import {APP_THEMES, FONT_MONO, FONT_SANS, MOLTEN_STAGE} from './theme';
 import {
+  BluetoothIcon,
   CloudIcon,
+  GlobeIcon,
+  HotspotIcon,
   LockIcon,
   SdCardIcon,
   ShieldCheckIcon,
   SmartphoneIcon,
+  SparkleAutoIcon,
   WifiDropIcon,
 } from './components/Icons';
 import {EASE_IN_OUT, EASE_OUT, reveal, SceneEnvelope} from './components/Motion';
@@ -34,12 +38,26 @@ const STORAGE_CATEGORIES = [
   {label: 'Documents', size: '11.5 GB', color: '#4F46E5', share: 11.5 / 87.0},
 ];
 
+const TRANSFER_MODES = [
+  {id: 'smart', label: 'Otomatis (Smart)', active: true},
+  {id: 'lan', label: 'LAN', active: false},
+  {id: 'hotspot', label: 'Luring', active: false},
+  {id: 'internet', label: 'Internet', active: false},
+] as const;
+
 const RADAR_PLATFORMS = [
   {label: 'iPhone Safari', color: '#38BDF8'},
   {label: 'Windows', color: '#60A5FA'},
   {label: 'Mac', color: '#A78BFA'},
   {label: 'Android', color: '#10B981'},
-];
+] as const;
+
+const SMART_PATHWAYS = [
+  {label: 'Wi-Fi LAN', color: '#10B981'},
+  {label: 'BLE Radar Standby', color: '#38BDF8'},
+  {label: 'Auto Hotspot AP', color: '#FFB300'},
+  {label: 'Tunnel PIN 4829', color: '#A855F7'},
+] as const;
 
 const NEARBY_PEERS = [
   {
@@ -103,11 +121,11 @@ export const Scene5StorageShare: React.FC = () => {
   const {durationInFrames} = useVideoConfig();
   const phoneEnter = reveal(frame, 2, 18, EASE_OUT);
 
-  // Proportional sweep aligned with VO_5 (274 frames, VO starts local 12):
-  // 0.00..0.38 Phase A: Animated Storage Dashboard ("Pantau storage animatif,")
-  // 0.38..1.00 Phase B: FerroDrop Cross-Platform Share + Vault/Cloud SFTP
-  const sweepStart = Math.round(durationInFrames * 0.33);
-  const sweepEnd = Math.round(durationInFrames * 0.41);
+  // Proportional sweep aligned with VO_5 (342 frames, VO starts local 12, 10.80s):
+  // 0.00..0.35 Phase A: Animated Storage Dashboard ("Pantau storage animatif,")
+  // 0.35..1.00 Phase B: Batch 10 Smart Auto FerroDrop + Private Vault + Cloud SFTP
+  const sweepStart = Math.round(durationInFrames * 0.28);
+  const sweepEnd = Math.round(durationInFrames * 0.35);
   const sweepP = interpolate(frame, [sweepStart, sweepEnd], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
@@ -122,7 +140,7 @@ export const Scene5StorageShare: React.FC = () => {
   // Storage donut & fluid wave progress during Phase A
   const storageFill = interpolate(
     frame,
-    [4, Math.round(durationInFrames * 0.26)],
+    [4, Math.round(durationInFrames * 0.22)],
     [0.08, 0.68],
     {
       extrapolateLeft: 'clamp',
@@ -153,10 +171,22 @@ export const Scene5StorageShare: React.FC = () => {
     5.5
   );
 
+  // Smart Auto pathway transition (Dekat BLE -> Auto Hotspot vs Jauh -> Tunnel Internet)
+  const routeSwitchP = interpolate(
+    frame,
+    [Math.round(durationInFrames * 0.50), Math.round(durationInFrames * 0.62)],
+    [0, 1],
+    {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: EASE_IN_OUT,
+    }
+  );
+
   // Vault / Cloud SFTP focus highlight in final clause ("lengkap brankas enkripsi dan cloud SFTP!")
   const securityFocus = interpolate(
     frame,
-    [Math.round(durationInFrames * 0.65), Math.round(durationInFrames * 0.72)],
+    [Math.round(durationInFrames * 0.70), Math.round(durationInFrames * 0.78)],
     [0, 1],
     {
       extrapolateLeft: 'clamp',
@@ -274,7 +304,7 @@ export const Scene5StorageShare: React.FC = () => {
                 color: MOLTEN_STAGE.textSecondary,
               }}
             >
-              QR Wi-Fi Drop Lintas Platform • Brankas XChaCha20 • Cloud SFTP
+              Smart Share 1-Ketukan (LAN / Luring / Tunnel) • Vault &amp; SFTP
             </div>
           </div>
         </div>
@@ -639,8 +669,8 @@ export const Scene5StorageShare: React.FC = () => {
               >
                 {[
                   {dir: 'DCIM/Camera', sz: '29.4 GB'},
-                  {dir: 'WhatsApp', sz: '18.2 GB'},
-                  {dir: 'Download', sz: '14.6 GB'},
+                  {dir: 'Downloads', sz: '18.2 GB'},
+                  {dir: 'Documents', sz: '14.6 GB'},
                 ].map((f) => (
                   <div
                     key={f.dir}
@@ -726,7 +756,7 @@ export const Scene5StorageShare: React.FC = () => {
             </div>
           </div>
 
-          {/* PHASE B: FerroDrop Cross-Platform Share + Private Vault + Cloud SFTP */}
+          {/* PHASE B: Batch 10 Smart Auto FerroDrop + Private Vault + Cloud SFTP */}
           <div
             style={{
               position: 'absolute',
@@ -736,7 +766,7 @@ export const Scene5StorageShare: React.FC = () => {
               opacity: phaseBVisible,
               display: 'flex',
               flexDirection: 'column',
-              gap: 14,
+              gap: 12,
             }}
           >
             {/* Header */}
@@ -755,16 +785,72 @@ export const Scene5StorageShare: React.FC = () => {
                 style={{
                   fontFamily: FONT_MONO,
                   fontSize: 12.5,
-                  fontWeight: 700,
+                  fontWeight: 800,
                   padding: '5px 12px',
                   borderRadius: 999,
-                  background: 'rgba(56, 189, 248, 0.16)',
-                  border: '1px solid rgba(56, 189, 248, 0.45)',
-                  color: MOLTEN_STAGE.steelCyan,
+                  background: 'rgba(16, 185, 129, 0.16)',
+                  border: '1px solid rgba(16, 185, 129, 0.48)',
+                  color: '#6EE7B7',
                 }}
               >
-                OFFLINE LAN
+                SMART AUTO
               </span>
+            </div>
+
+            {/* Batch 10 Mode Selector Strip */}
+            <div
+              style={{
+                padding: 5,
+                borderRadius: 18,
+                background: MOLTEN_SURFACE.cardBg,
+                border: `1px solid ${MOLTEN_SURFACE.cardBorder}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+              }}
+            >
+              {TRANSFER_MODES.map((mode) => {
+                const IconComp =
+                  mode.id === 'smart'
+                    ? SparkleAutoIcon
+                    : mode.id === 'lan'
+                      ? WifiDropIcon
+                      : mode.id === 'hotspot'
+                        ? HotspotIcon
+                        : GlobeIcon;
+                return (
+                  <div
+                    key={mode.id}
+                    style={{
+                      flex: mode.active ? 1.45 : 1,
+                      padding: '8px 10px',
+                      borderRadius: 13,
+                      background: mode.active
+                        ? MOLTEN_STAGE.moltenOrange
+                        : 'rgba(255,255,255,0.05)',
+                      border: `1px solid ${
+                        mode.active
+                          ? MOLTEN_STAGE.moltenOrange
+                          : 'rgba(255,255,255,0.10)'
+                      }`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                      fontSize: 13.5,
+                      fontWeight: mode.active ? 800 : 600,
+                      color: mode.active ? '#FFFFFF' : '#CBD5E1',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <IconComp
+                      size={15}
+                      color={mode.active ? '#FFFFFF' : '#94A3B8'}
+                    />
+                    <span>{mode.label}</span>
+                  </div>
+                );
+              })}
             </div>
 
             <div
@@ -772,202 +858,226 @@ export const Scene5StorageShare: React.FC = () => {
                 flex: 1,
                 display: 'flex',
                 flexDirection: 'column',
-                justifyContent: 'flex-start',
-                gap: 18,
-              }}
-            >
-
-            {/* FerroDrop Wi-Fi Drop QR Card */}
-            <div
-              style={{
-                padding: '18px 18px',
-                borderRadius: 24,
-                background:
-                  'linear-gradient(155deg, rgba(24, 33, 56, 0.96) 0%, rgba(14, 20, 35, 0.96) 100%)',
-                border: `1.5px solid ${
-                  securityFocus < 0.5
-                    ? MOLTEN_STAGE.steelCyan
-                    : 'rgba(56, 189, 248, 0.30)'
-                }`,
-                boxShadow:
-                  securityFocus < 0.5
-                    ? '0 18px 42px rgba(0,0,0,0.45), 0 0 26px rgba(56,189,248,0.18)'
-                    : '0 14px 32px rgba(0,0,0,0.38)',
-                display: 'flex',
-                flexDirection: 'column',
+                justifyContent: 'space-between',
                 gap: 14,
               }}
             >
-              {/* Card Top Row */}
+              {/* Unified Smart Auto QR Card */}
               <div
                 style={{
+                  padding: '20px 18px',
+                  borderRadius: 24,
+                  background:
+                    'linear-gradient(155deg, rgba(24, 33, 56, 0.96) 0%, rgba(14, 20, 35, 0.96) 100%)',
+                  border: `1.5px solid ${
+                    securityFocus < 0.5
+                      ? MOLTEN_STAGE.steelCyan
+                      : 'rgba(56, 189, 248, 0.30)'
+                  }`,
+                  boxShadow:
+                    securityFocus < 0.5
+                      ? '0 18px 42px rgba(0,0,0,0.45), 0 0 26px rgba(56,189,248,0.18)'
+                      : '0 14px 32px rgba(0,0,0,0.38)',
                   display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
+                  flexDirection: 'column',
+                  gap: 14,
                 }}
               >
-                <div style={{display: 'flex', alignItems: 'center', gap: 11}}>
+                {/* Card Top Row */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                  }}
+                >
+                  <div style={{display: 'flex', alignItems: 'center', gap: 11}}>
+                    <div
+                      style={{
+                        width: 40,
+                        height: 40,
+                        borderRadius: 13,
+                        background: 'rgba(56, 189, 248, 0.18)',
+                        border: '1px solid rgba(56, 189, 248, 0.45)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <SparkleAutoIcon size={20} color={MOLTEN_STAGE.steelCyan} />
+                    </div>
+                    <div>
+                      <div style={{fontSize: 19, fontWeight: 800}}>
+                        Smart Auto Transfer
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color: MOLTEN_STAGE.textSecondary,
+                        }}
+                      >
+                        1 QR Pintar • Pilih Jalur Terbaik Otomatis
+                      </div>
+                    </div>
+                  </div>
+
                   <div
                     style={{
-                      width: 42,
-                      height: 42,
-                      borderRadius: 13,
-                      background: 'rgba(56, 189, 248, 0.18)',
-                      border: '1px solid rgba(56, 189, 248, 0.45)',
+                      padding: '5px 10px',
+                      borderRadius: 999,
+                      background: 'rgba(16, 185, 129, 0.18)',
+                      border: '1px solid rgba(16, 185, 129, 0.50)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontFamily: FONT_MONO,
+                      fontSize: 11.5,
+                      fontWeight: 800,
+                      color: '#6EE7B7',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        background: '#10B981',
+                      }}
+                    />
+                    LIVE
+                  </div>
+                </div>
+
+                {/* Live Pathway Status Badges */}
+                <div style={{display: 'flex', flexWrap: 'wrap', gap: 7}}>
+                  {SMART_PATHWAYS.map((pathway) => (
+                    <div
+                      key={pathway.label}
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: 999,
+                        background: `${pathway.color}1C`,
+                        border: `1px solid ${pathway.color}55`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        fontFamily: FONT_MONO,
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        color: '#F8FAFC',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: '50%',
+                          background: pathway.color,
+                        }}
+                      />
+                      <span>{pathway.label}</span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Unified Smart QR Code (FERRODROP1:...) + Connection Details */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 15,
+                  }}
+                >
+                  {/* Crisp Vector SVG QR Code */}
+                  <div
+                    style={{
+                      width: 170,
+                      height: 170,
+                      padding: 10,
+                      borderRadius: 20,
+                      background: '#FFFFFF',
+                      boxShadow: '0 10px 26px rgba(0,0,0,0.42)',
+                      flexShrink: 0,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
                   >
-                    <WifiDropIcon size={22} color={MOLTEN_STAGE.steelCyan} />
-                  </div>
-                  <div>
-                    <div style={{fontSize: 19.5, fontWeight: 800}}>
-                      FerroDrop Wi-Fi Drop
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 13,
-                        color: MOLTEN_STAGE.textSecondary,
-                      }}
+                    <svg
+                      width="150"
+                      height="150"
+                      viewBox="0 0 21 21"
+                      shapeRendering="crispEdges"
                     >
-                      Scan QR di Safari iPhone atau Browser PC
-                    </div>
+                      <rect width="21" height="21" fill="#FFFFFF" />
+                      {QR_MATRIX.map((row, y) =>
+                        row.split('').map((cell, x) =>
+                          cell === '1' ? (
+                            <rect
+                              key={`${x}-${y}`}
+                              x={x}
+                              y={y}
+                              width={1}
+                              height={1}
+                              fill="#0B101B"
+                            />
+                          ) : null
+                        )
+                      )}
+                    </svg>
                   </div>
-                </div>
 
-                <div
-                  style={{
-                    padding: '5px 10px',
-                    borderRadius: 999,
-                    background: 'rgba(16, 185, 129, 0.18)',
-                    border: '1px solid rgba(16, 185, 129, 0.50)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontFamily: FONT_MONO,
-                    fontSize: 11.5,
-                    fontWeight: 800,
-                    color: '#6EE7B7',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: '50%',
-                      background: '#10B981',
-                    }}
-                  />
-                  LIVE
-                </div>
-              </div>
-
-              {/* QR Code + Endpoint & PIN */}
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 16,
-                }}
-              >
-                {/* Crisp Vector SVG QR Code */}
-                <div
-                  style={{
-                    width: 176,
-                    height: 176,
-                    padding: 11,
-                    borderRadius: 20,
-                    background: '#FFFFFF',
-                    boxShadow: '0 10px 26px rgba(0,0,0,0.42)',
-                    flexShrink: 0,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  <svg
-                    width="154"
-                    height="154"
-                    viewBox="0 0 21 21"
-                    shapeRendering="crispEdges"
-                  >
-                    <rect width="21" height="21" fill="#FFFFFF" />
-                    {QR_MATRIX.map((row, y) =>
-                      row.split('').map((cell, x) =>
-                        cell === '1' ? (
-                          <rect
-                            key={`${x}-${y}`}
-                            x={x}
-                            y={y}
-                            width={1}
-                            height={1}
-                            fill="#0B101B"
-                          />
-                        ) : null
-                      )
-                    )}
-                  </svg>
-                </div>
-
-                {/* Connection Details Column */}
-                <div
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
+                  {/* Smart Payload + PIN + Summary */}
                   <div
                     style={{
-                      padding: '10px 12px',
-                      borderRadius: 14,
-                      background: 'rgba(255,255,255,0.07)',
-                      border: '1px solid rgba(255,255,255,0.14)',
-                    }}
-                  >
-                    <div
-                      style={{
-                        fontFamily: FONT_MONO,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: MOLTEN_STAGE.textMuted,
-                        letterSpacing: '0.06em',
-                      }}
-                    >
-                      ALAMAT WI-FI DROP
-                    </div>
-                    <div
-                      style={{
-                        fontFamily: FONT_MONO,
-                        fontSize: 14.5,
-                        fontWeight: 800,
-                        color: MOLTEN_STAGE.steelCyan,
-                        marginTop: 3,
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                      }}
-                    >
-                      http://192.168.1.24:8765
-                    </div>
-                  </div>
-
-                  <div
-                    style={{
+                      flex: 1,
+                      minWidth: 0,
                       display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
+                      flexDirection: 'column',
+                      gap: 9,
                     }}
                   >
                     <div
                       style={{
-                        flex: 1,
                         padding: '9px 12px',
+                        borderRadius: 14,
+                        background: 'rgba(255,255,255,0.07)',
+                        border: '1px solid rgba(255,255,255,0.14)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontFamily: FONT_MONO,
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          color: MOLTEN_STAGE.textMuted,
+                          letterSpacing: '0.06em',
+                        }}
+                      >
+                        SMART QR PAYLOAD
+                      </div>
+                      <div
+                        style={{
+                          fontFamily: FONT_MONO,
+                          fontSize: 13.5,
+                          fontWeight: 800,
+                          color: MOLTEN_STAGE.steelCyan,
+                          marginTop: 3,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        FERRODROP1:&#123;&quot;pin&quot;:&quot;4829&quot;,&quot;ble&quot;:true&#125;
+                      </div>
+                    </div>
+
+                    <div
+                      style={{
+                        padding: '8px 12px',
                         borderRadius: 14,
                         background: 'rgba(255, 107, 53, 0.16)',
                         border: '1px solid rgba(255, 107, 53, 0.45)',
@@ -979,169 +1089,273 @@ export const Scene5StorageShare: React.FC = () => {
                       <span
                         style={{
                           fontFamily: FONT_MONO,
-                          fontSize: 15,
+                          fontSize: 14.5,
                           fontWeight: 800,
                           color: '#FED7AA',
                         }}
                       >
-                        PIN 4829
+                        Tunnel PIN 4829
                       </span>
                       <ShieldCheckIcon
                         size={17}
                         color={MOLTEN_STAGE.moltenOrange}
                       />
                     </div>
-                  </div>
 
-                  <div
-                    style={{
-                      fontFamily: FONT_MONO,
-                      fontSize: 12,
-                      color: '#CBD5E1',
-                    }}
-                  >
-                    3 file siap kirim • 148 MB • Zero App
+                    <div
+                      style={{
+                        fontFamily: FONT_MONO,
+                        fontSize: 12,
+                        color: '#CBD5E1',
+                      }}
+                    >
+                      3 file siap • 148 MB • iPhone / PC
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              {/* Transfer Counters Strip */}
-              <div
-                style={{
-                  padding: '10px 14px',
-                  borderRadius: 14,
-                  background: 'rgba(255,255,255,0.05)',
-                  border: '1px solid rgba(255,255,255,0.10)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  fontFamily: FONT_MONO,
-                  fontSize: 12.5,
-                  color: '#CBD5E1',
-                }}
-              >
-                <span>Terkirim: 12 file</span>
-                <span style={{color: '#6EE7B7', fontWeight: 700}}>
-                  Diterima: 5 file
-                </span>
-                <span style={{color: MOLTEN_STAGE.steelCyan, fontWeight: 700}}>
-                  Drag &amp; Drop Web
-                </span>
-              </div>
-            </div>
-
-            {/* Perangkat Terdekat Radar (_ferrodrop._tcp.) Card */}
-            <div
-              style={{
-                padding: '16px 18px',
-                borderRadius: 22,
-                background: MOLTEN_SURFACE.cardBg,
-                border: `1px solid ${MOLTEN_SURFACE.cardBorder}`,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 11,
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <div style={{display: 'flex', alignItems: 'center', gap: 9}}>
-                  <span
-                    style={{
-                      width: 10,
-                      height: 10,
-                      borderRadius: '50%',
-                      background: MOLTEN_STAGE.steelCyan,
-                      opacity: radarPulse,
-                      boxShadow: `0 0 12px ${MOLTEN_STAGE.steelCyan}`,
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span style={{fontSize: 17.5, fontWeight: 800}}>
-                    Perangkat Terdekat Radar
-                  </span>
-                </div>
-                <span
+                {/* Compact Automatic Transition Indicator (Dekat BLE -> Hotspot vs Jauh -> Tunnel) */}
+                <div
                   style={{
-                    fontFamily: FONT_MONO,
-                    fontSize: 12,
-                    fontWeight: 700,
-                    padding: '4px 10px',
-                    borderRadius: 999,
-                    background: 'rgba(56, 189, 248, 0.14)',
-                    border: '1px solid rgba(56, 189, 248, 0.36)',
-                    color: MOLTEN_STAGE.steelCyan,
-                    whiteSpace: 'nowrap',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
                   }}
                 >
-                  _ferrodrop._tcp.
-                </span>
-              </div>
-
-              {/* Platform Chips: iPhone Safari • Windows • Mac • Android */}
-              <div style={{display: 'flex', flexWrap: 'wrap', gap: 7}}>
-                {RADAR_PLATFORMS.map((plat) => (
                   <div
-                    key={plat.label}
                     style={{
-                      padding: '6px 12px',
-                      borderRadius: 999,
-                      background: 'rgba(255,255,255,0.08)',
-                      border: `1px solid ${plat.color}55`,
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      fontSize: 13,
-                      fontWeight: 700,
-                      color: '#F8FAFC',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    <span
-                      style={{
-                        width: 7,
-                        height: 7,
-                        borderRadius: '50%',
-                        background: plat.color,
-                      }}
-                    />
-                    <span>{plat.label}</span>
-                  </div>
-                ))}
-              </div>
-
-              {/* Discovered LAN Peers */}
-              <div style={{display: 'flex', flexDirection: 'column', gap: 8}}>
-                {NEARBY_PEERS.map((peer) => (
-                  <div
-                    key={peer.name}
-                    style={{
-                      padding: '10px 13px',
-                      borderRadius: 15,
-                      background: 'rgba(255,255,255,0.06)',
-                      border: '1px solid rgba(255,255,255,0.12)',
+                      padding: '8px 12px',
+                      borderRadius: 12,
+                      background:
+                        routeSwitchP < 0.5
+                          ? 'rgba(16, 185, 129, 0.18)'
+                          : 'rgba(255,255,255,0.05)',
+                      border: `1px solid ${
+                        routeSwitchP < 0.5
+                          ? 'rgba(16, 185, 129, 0.55)'
+                          : 'rgba(255,255,255,0.12)'
+                      }`,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      gap: 10,
+                      gap: 8,
                     }}
                   >
-                    <div style={{minWidth: 0}}>
-                      <div
+                    <div style={{display: 'flex', alignItems: 'center', gap: 7}}>
+                      <BluetoothIcon
+                        size={14}
+                        color={
+                          routeSwitchP < 0.5
+                            ? '#6EE7B7'
+                            : MOLTEN_STAGE.steelCyan
+                        }
+                      />
+                      <span
                         style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
+                          fontFamily: FONT_MONO,
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          color: routeSwitchP < 0.5 ? '#ECFDF5' : '#CBD5E1',
                         }}
                       >
-                        <span
+                        Deteksi BLE Dekat → Auto Hotspot 0 Kuota
+                      </span>
+                    </div>
+                    <span
+                      style={{
+                        fontFamily: FONT_MONO,
+                        fontSize: 11,
+                        fontWeight: 800,
+                        color: routeSwitchP < 0.5 ? '#6EE7B7' : '#94A3B8',
+                      }}
+                    >
+                      DEKAT
+                    </span>
+                  </div>
+
+                  <div
+                    style={{
+                      padding: '8px 12px',
+                      borderRadius: 12,
+                      background:
+                        routeSwitchP >= 0.5
+                          ? 'rgba(168, 85, 247, 0.20)'
+                          : 'rgba(255,255,255,0.05)',
+                      border: `1px solid ${
+                        routeSwitchP >= 0.5
+                          ? 'rgba(168, 85, 247, 0.55)'
+                          : 'rgba(255,255,255,0.12)'
+                      }`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{display: 'flex', alignItems: 'center', gap: 7}}>
+                      <GlobeIcon
+                        size={14}
+                        color={
+                          routeSwitchP >= 0.5
+                            ? '#D8B4FE'
+                            : MOLTEN_STAGE.textMuted
+                        }
+                      />
+                      <span
+                        style={{
+                          fontFamily: FONT_MONO,
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          color: routeSwitchP >= 0.5 ? '#FAF5FF' : '#CBD5E1',
+                        }}
+                      >
+                        Jauh → Tunnel Internet
+                      </span>
+                    </div>
+                    <span
+                      style={{
+                        fontFamily: FONT_MONO,
+                        fontSize: 11,
+                        fontWeight: 800,
+                        color: routeSwitchP >= 0.5 ? '#D8B4FE' : '#94A3B8',
+                      }}
+                    >
+                      REMOTE
+                    </span>
+                  </div>
+                </div>
+
+                {/* Transfer Counters Strip */}
+                <div
+                  style={{
+                    padding: '10px 14px',
+                    borderRadius: 14,
+                    background: 'rgba(255,255,255,0.05)',
+                    border: '1px solid rgba(255,255,255,0.10)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    fontFamily: FONT_MONO,
+                    fontSize: 12.5,
+                    color: '#CBD5E1',
+                  }}
+                >
+                  <span>Terkirim: 12 file</span>
+                  <span style={{color: '#6EE7B7', fontWeight: 700}}>
+                    Diterima: 5 file
+                  </span>
+                  <span style={{color: MOLTEN_STAGE.steelCyan, fontWeight: 700}}>
+                    Drag &amp; Drop Web
+                  </span>
+                </div>
+              </div>
+
+              {/* Perangkat Terdekat Radar (_ferrodrop._tcp.) Card */}
+              <div
+                style={{
+                  padding: '18px 18px',
+                  borderRadius: 21,
+                  background: MOLTEN_SURFACE.cardBg,
+                  border: `1px solid ${MOLTEN_SURFACE.cardBorder}`,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 13,
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{display: 'flex', alignItems: 'center', gap: 9}}>
+                    <span
+                      style={{
+                        width: 9,
+                        height: 9,
+                        borderRadius: '50%',
+                        background: MOLTEN_STAGE.steelCyan,
+                        opacity: radarPulse,
+                        boxShadow: `0 0 12px ${MOLTEN_STAGE.steelCyan}`,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{fontSize: 17, fontWeight: 800}}>
+                      Perangkat Terdekat Radar
+                    </span>
+                  </div>
+                  <span
+                    style={{
+                      fontFamily: FONT_MONO,
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      padding: '4px 9px',
+                      borderRadius: 999,
+                      background: 'rgba(56, 189, 248, 0.14)',
+                      border: '1px solid rgba(56, 189, 248, 0.36)',
+                      color: MOLTEN_STAGE.steelCyan,
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    _ferrodrop._tcp.
+                  </span>
+                </div>
+
+                {/* Cross-Platform Chips */}
+                <div style={{display: 'flex', flexWrap: 'wrap', gap: 7}}>
+                  {RADAR_PLATFORMS.map((plat) => (
+                    <div
+                      key={plat.label}
+                      style={{
+                        padding: '5px 11px',
+                        borderRadius: 999,
+                        background: 'rgba(255,255,255,0.08)',
+                        border: `1px solid ${plat.color}55`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12.5,
+                        fontWeight: 700,
+                        color: '#F8FAFC',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <span
+                        style={{
+                          width: 6.5,
+                          height: 6.5,
+                          borderRadius: '50%',
+                          background: plat.color,
+                        }}
+                      />
+                      <span>{plat.label}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div style={{display: 'flex', gap: 9}}>
+                  {NEARBY_PEERS.map((peer) => (
+                    <div
+                      key={peer.name}
+                      style={{
+                        flex: 1,
+                        padding: '9px 11px',
+                        borderRadius: 14,
+                        background: 'rgba(255,255,255,0.06)',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{minWidth: 0}}>
+                        <div
                           style={{
-                            fontSize: 15,
+                            fontSize: 13.5,
                             fontWeight: 700,
                             color: '#F8FAFC',
                             whiteSpace: 'nowrap',
@@ -1150,205 +1364,193 @@ export const Scene5StorageShare: React.FC = () => {
                           }}
                         >
                           {peer.name}
-                        </span>
-                        <span
+                        </div>
+                        <div
                           style={{
                             fontFamily: FONT_MONO,
-                            fontSize: 10.5,
-                            fontWeight: 800,
-                            padding: '2px 7px',
-                            borderRadius: 999,
-                            background: `${peer.badgeColor}24`,
-                            color: peer.badgeColor,
+                            fontSize: 11,
+                            color: MOLTEN_STAGE.textMuted,
+                            marginTop: 2,
                           }}
                         >
-                          {peer.badge}
-                        </span>
+                          {peer.endpoint}
+                        </div>
                       </div>
-                      <div
+                      <span
                         style={{
                           fontFamily: FONT_MONO,
-                          fontSize: 12,
-                          color: MOLTEN_STAGE.textMuted,
-                          marginTop: 2,
+                          fontSize: 10.5,
+                          fontWeight: 800,
+                          padding: '3px 7px',
+                          borderRadius: 999,
+                          background: `${peer.badgeColor}24`,
+                          color: peer.badgeColor,
+                          flexShrink: 0,
                         }}
                       >
-                        {peer.endpoint}
-                      </div>
+                        {peer.badge}
+                      </span>
                     </div>
+                  ))}
+                </div>
+              </div>
 
+              {/* Compact Bottom Row: Private Vault (XChaCha20) & Cloud & SFTP (SSH • WebDAV) */}
+              <div style={{display: 'flex', gap: 12}}>
+                <div
+                  style={{
+                    flex: 1,
+                    padding: '20px 18px',
+                    borderRadius: 20,
+                    background: MOLTEN_SURFACE.cardBg,
+                    border: `1.5px solid ${
+                      securityFocus >= 0.5
+                        ? MOLTEN_STAGE.moltenOrange
+                        : MOLTEN_SURFACE.cardBorder
+                    }`,
+                    boxShadow:
+                      securityFocus >= 0.5
+                        ? '0 0 22px rgba(255,107,53,0.22)'
+                        : 'none',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
                     <div
                       style={{
-                        padding: '6px 12px',
-                        borderRadius: 10,
-                        background: MOLTEN_STAGE.moltenOrange,
-                        color: '#FFFFFF',
-                        fontSize: 12.5,
-                        fontWeight: 800,
-                        whiteSpace: 'nowrap',
+                        width: 38,
+                        height: 38,
+                        borderRadius: 11,
+                        background: 'rgba(255, 107, 53, 0.20)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
                       }}
                     >
-                      Kirim →
+                      <LockIcon size={20} color={MOLTEN_STAGE.moltenOrange} />
                     </div>
+                    <span
+                      style={{
+                        fontFamily: FONT_MONO,
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        padding: '4px 9px',
+                        borderRadius: 999,
+                        background: 'rgba(255, 107, 53, 0.18)',
+                        color: MOLTEN_STAGE.moltenOrangeSoft,
+                      }}
+                    >
+                      XChaCha20
+                    </span>
                   </div>
-                ))}
-              </div>
-            </div>
+                  <div style={{fontSize: 18, fontWeight: 800}}>
+                    Private Vault
+                  </div>
+                  <div
+                    style={{
+                      fontFamily: FONT_MONO,
+                      fontSize: 12,
+                      fontWeight: 600,
+                      color: MOLTEN_STAGE.textSecondary,
+                    }}
+                  >
+                    Biometric Lock • Argon2id
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: MOLTEN_STAGE.textMuted,
+                    }}
+                  >
+                    Brankas enkripsi lokal aman
+                  </div>
+                </div>
 
-            {/* Compact Bottom Row: Private Vault (XChaCha20) & Cloud & SFTP (SSH • WebDAV) */}
-            <div style={{display: 'flex', gap: 12}}>
-              <div
-                style={{
-                  flex: 1,
-                  padding: '17px 17px',
-                  borderRadius: 21,
-                  background: MOLTEN_SURFACE.cardBg,
-                  border: `1.5px solid ${
-                    securityFocus >= 0.5
-                      ? MOLTEN_STAGE.moltenOrange
-                      : MOLTEN_SURFACE.cardBorder
-                  }`,
-                  boxShadow:
-                    securityFocus >= 0.5
-                      ? '0 0 22px rgba(255,107,53,0.22)'
-                      : 'none',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 9,
-                }}
-              >
                 <div
                   style={{
+                    flex: 1,
+                    padding: '20px 18px',
+                    borderRadius: 20,
+                    background: MOLTEN_SURFACE.cardBg,
+                    border: `1.5px solid ${
+                      securityFocus >= 0.5
+                        ? MOLTEN_STAGE.steelCyan
+                        : MOLTEN_SURFACE.cardBorder
+                    }`,
+                    boxShadow:
+                      securityFocus >= 0.5
+                        ? '0 0 22px rgba(56,189,248,0.22)'
+                        : 'none',
                     display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
+                    flexDirection: 'column',
+                    gap: 10,
                   }}
                 >
                   <div
                     style={{
-                      width: 40,
-                      height: 40,
-                      borderRadius: 12,
-                      background: 'rgba(255, 107, 53, 0.20)',
                       display: 'flex',
                       alignItems: 'center',
-                      justifyContent: 'center',
+                      justifyContent: 'space-between',
                     }}
                   >
-                    <LockIcon size={21} color={MOLTEN_STAGE.moltenOrange} />
+                    <div
+                      style={{
+                        width: 38,
+                        height: 38,
+                        borderRadius: 11,
+                        background: 'rgba(56, 189, 248, 0.20)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <CloudIcon size={20} color={MOLTEN_STAGE.steelCyan} />
+                    </div>
+                    <span
+                      style={{
+                        fontFamily: FONT_MONO,
+                        fontSize: 11.5,
+                        fontWeight: 800,
+                        padding: '4px 9px',
+                        borderRadius: 999,
+                        background: 'rgba(56, 189, 248, 0.18)',
+                        color: MOLTEN_STAGE.steelCyan,
+                      }}
+                    >
+                      SSH • WebDAV
+                    </span>
                   </div>
-                  <span
-                    style={{
-                      fontFamily: FONT_MONO,
-                      fontSize: 12,
-                      fontWeight: 800,
-                      padding: '4px 10px',
-                      borderRadius: 999,
-                      background: 'rgba(255, 107, 53, 0.18)',
-                      color: MOLTEN_STAGE.moltenOrangeSoft,
-                    }}
-                  >
-                    XChaCha20
-                  </span>
-                </div>
-                <div style={{fontSize: 19, fontWeight: 800}}>Private Vault</div>
-                <div
-                  style={{
-                    fontFamily: FONT_MONO,
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    color: MOLTEN_STAGE.textSecondary,
-                  }}
-                >
-                  Biometric Lock • Argon2id
-                </div>
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    color: MOLTEN_STAGE.textMuted,
-                  }}
-                >
-                  Brankas enkripsi lokal aman
-                </div>
-              </div>
-
-              <div
-                style={{
-                  flex: 1,
-                  padding: '17px 17px',
-                  borderRadius: 21,
-                  background: MOLTEN_SURFACE.cardBg,
-                  border: `1.5px solid ${
-                    securityFocus >= 0.5
-                      ? MOLTEN_STAGE.steelCyan
-                      : MOLTEN_SURFACE.cardBorder
-                  }`,
-                  boxShadow:
-                    securityFocus >= 0.5
-                      ? '0 0 22px rgba(56,189,248,0.22)'
-                      : 'none',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 9,
-                }}
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                  }}
-                >
+                  <div style={{fontSize: 18, fontWeight: 800}}>
+                    Cloud &amp; SFTP
+                  </div>
                   <div
                     style={{
-                      width: 40,
-                      height: 40,
-                      borderRadius: 12,
-                      background: 'rgba(56, 189, 248, 0.20)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                    }}
-                  >
-                    <CloudIcon size={21} color={MOLTEN_STAGE.steelCyan} />
-                  </div>
-                  <span
-                    style={{
                       fontFamily: FONT_MONO,
                       fontSize: 12,
-                      fontWeight: 800,
-                      padding: '4px 10px',
-                      borderRadius: 999,
-                      background: 'rgba(56, 189, 248, 0.18)',
-                      color: MOLTEN_STAGE.steelCyan,
+                      fontWeight: 600,
+                      color: MOLTEN_STAGE.textSecondary,
                     }}
                   >
-                    SSH • WebDAV
-                  </span>
-                </div>
-                <div style={{fontSize: 19, fontWeight: 800}}>
-                  Cloud &amp; SFTP
-                </div>
-                <div
-                  style={{
-                    fontFamily: FONT_MONO,
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    color: MOLTEN_STAGE.textSecondary,
-                  }}
-                >
-                  Remote SFTP • WebDAV Mount
-                </div>
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    color: MOLTEN_STAGE.textMuted,
-                  }}
-                >
-                  Akses server &amp; cloud langsung
+                    Remote SFTP • WebDAV Mount
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: MOLTEN_STAGE.textMuted,
+                    }}
+                  >
+                    Akses server &amp; cloud langsung
+                  </div>
                 </div>
               </div>
-            </div>
             </div>
           </div>
         </PhoneFrame>

@@ -6,7 +6,7 @@ import {
   PauseIcon,
   PipIcon,
   PlayIcon,
-  WhatsAppIcon,
+  ZoomInIcon,
 } from './components/Icons';
 import {
   EASE_IN_OUT,
@@ -35,7 +35,7 @@ const MOLTEN_SURFACE: PhoneSurfaceStyle = {
 const SMART_ALBUMS = [
   {name: 'All Timeline', count: '1,482', active: true},
   {name: 'Camera', count: '642', active: false},
-  {name: 'WhatsApp Images', count: '518', active: false},
+  {name: 'Downloads', count: '518', active: false},
   {name: 'Screenshots', count: '322', active: false},
 ];
 
@@ -131,14 +131,15 @@ export const Scene3GalleryMedia: React.FC = () => {
   const {durationInFrames} = useVideoConfig();
   const phoneEnter = reveal(frame, 2, 18, EASE_OUT);
 
-  // Proportional timing aligned with VO_3 (277 frames total, VO starts local 12):
-  // 0..21% Gallery scroll -> 17..33% Media3 Player HUD + PiP
-  // -> 33..66% Built-in PDF Reader + Zoom (1.0x -> 2.2x)
-  // -> 66..100% WhatsApp Bridge modal (Dokumen Kualitas Asli)
-  const scrollEnd = Math.round(durationInFrames * 0.21);
+  // Proportional timing aligned with VO_3 (248 frames total, VO starts local 12):
+  // 0..22% Gallery scroll -> 17..100% Media3 PiP HUD (Upper Half)
+  // Lower Overlay Slot:
+  // -> 22..58% Full-Res Image Pinch-to-Zoom (Sunset_RAW.dng, 1.0x -> 3.2x)
+  // -> 58..100% Built-in PDF Reader + Zoom (1.0x -> 2.2x)
+  const scrollEnd = Math.round(durationInFrames * 0.22);
   const hudStart = Math.round(durationInFrames * 0.17);
-  const pdfStart = Math.round(durationInFrames * 0.33);
-  const waStart = Math.round(durationInFrames * 0.66);
+  const imgZoomStart = Math.round(durationInFrames * 0.22);
+  const pdfStart = Math.round(durationInFrames * 0.58);
 
   const gridScrollY = interpolate(frame, [6, scrollEnd], [0, -86], {
     extrapolateLeft: 'clamp',
@@ -146,19 +147,43 @@ export const Scene3GalleryMedia: React.FC = () => {
     easing: EASE_IN_OUT,
   });
 
-  const mediaHudP = reveal(frame, hudStart, 20, EASE_OUT);
+  const mediaHudP = reveal(frame, hudStart, 18, EASE_OUT);
 
-  const pdfFadeOutStart = waStart - 12;
-  const pdfExit = interpolate(frame, [pdfFadeOutStart, waStart], [1, 0], {
+  // Card 3A: Full-Res Image Pinch-to-Zoom (22%..58%)
+  const imgEnter = reveal(frame, imgZoomStart, 15, EASE_OUT);
+  const imgExit = interpolate(frame, [pdfStart - 12, pdfStart], [1, 0], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
     easing: EASE_IN_OUT,
   });
-  const pdfEnter = reveal(frame, pdfStart, 16, EASE_OUT);
-  const pdfCardP = pdfEnter * pdfExit;
+  const imgCardP = imgEnter * imgExit;
+
+  const imgZoomT = interpolate(
+    frame,
+    [imgZoomStart + 8, imgZoomStart + 52],
+    [0, 1],
+    {
+      extrapolateLeft: 'clamp',
+      extrapolateRight: 'clamp',
+      easing: EASE_IN_OUT,
+    }
+  );
+  const imgZoom = 1.0 + imgZoomT * 2.2; // 1.0x -> 3.2x
+  const imgZoomLabel = `${imgZoom.toFixed(1)}x • Reset`;
+  const imgPanX = interpolate(imgZoomT, [0, 1], [0, -10]);
+  const imgPanY = interpolate(imgZoomT, [0, 1], [0, -6]);
+  const pinchRingOpacity = interpolate(
+    imgZoomT,
+    [0, 0.15, 0.8, 1],
+    [0, 0.85, 0.85, 0.25],
+    {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'}
+  );
+
+  // Card 3B: Built-in PDF Reader + Zoom (58%..100%)
+  const pdfCardP = reveal(frame, pdfStart, 15, EASE_OUT);
 
   // Smooth zoom 1.0x -> 2.2x inside Built-in PdfRenderer preview
-  const pdfZoomT = interpolate(frame, [pdfStart + 4, pdfStart + 26], [0, 1], {
+  const pdfZoomT = interpolate(frame, [pdfStart + 6, pdfStart + 38], [0, 1], {
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
     easing: EASE_IN_OUT,
@@ -166,8 +191,6 @@ export const Scene3GalleryMedia: React.FC = () => {
   const pdfZoom = 1.0 + pdfZoomT * 1.2;
   const pdfZoomLabel = `${pdfZoom.toFixed(1)}x`;
   const pdfPanY = interpolate(pdfZoomT, [0, 1], [0, -96]);
-
-  const waModalP = reveal(frame, waStart + 1, 20, EASE_OUT);
 
   // Scrubber progress across Media3 playback (00:12 -> 00:36)
   const playFraction = interpolate(
@@ -200,9 +223,9 @@ export const Scene3GalleryMedia: React.FC = () => {
       fadeOutFrames={14}
     >
       <SceneCaption
-        kicker="02 • GALLERY, PDF READER & WHATSAPP"
-        headline="Galeri, PDF & Share Ori"
-        subline="Media3 PiP • Preview PDF Zoom Tanpa App Lain • WA Kualitas Asli"
+        kicker="02 • GALLERY, ZOOM & PDF"
+        headline="Galeri, Zoom & PDF"
+        subline="Full-Res Pinch Zoom 5x • Media3 PiP • Preview PDF Tanpa App Lain"
         accentColor={MOLTEN_STAGE.steelCyan}
       />
 
@@ -452,7 +475,7 @@ export const Scene3GalleryMedia: React.FC = () => {
                 zIndex: 18,
               }}
             >
-              {/* Media3 Video Surface (Upper Half — remains cleanly visible above PDF/WhatsApp!) */}
+              {/* Media3 Video Surface (Upper Half — remains cleanly visible above Image Zoom / PDF!) */}
               <div
                 style={{
                   flexShrink: 0,
@@ -728,7 +751,7 @@ export const Scene3GalleryMedia: React.FC = () => {
                 </div>
               </div>
 
-              {/* Lower Overlay Slot: Built-in PDF Reader (34%..65%) -> WhatsApp Bridge (65%..100%) */}
+              {/* Lower Overlay Slot: Full-Res Image Zoom (22%..58%) -> Built-in PDF Reader (58%..100%) */}
               <div
                 style={{
                   position: 'relative',
@@ -737,7 +760,287 @@ export const Scene3GalleryMedia: React.FC = () => {
                   marginTop: 18,
                 }}
               >
-                {/* LAYER 3A: Built-in PDF Reader Glass Card */}
+                {/* LAYER 3A: Full-Res Image Pinch-to-Zoom Card (Sunset_RAW.dng) */}
+                {imgCardP > 0.01 && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      inset: 0,
+                      opacity: imgCardP,
+                      transform: `translateY(${
+                        (1 - imgEnter) * 28 + (1 - imgExit) * -12
+                      }px) scale(${0.96 + imgCardP * 0.04})`,
+                      padding: '16px 18px 18px',
+                      borderRadius: 28,
+                      background:
+                        'linear-gradient(160deg, rgba(22,30,49,0.98) 0%, rgba(15,21,36,0.98) 100%)',
+                      border: '1.5px solid rgba(255, 107, 53, 0.44)',
+                      boxShadow: '0 24px 56px rgba(0,0,0,0.65)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 12,
+                    }}
+                  >
+                    {/* Card Header */}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 12,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div
+                          style={{
+                            width: 42,
+                            height: 42,
+                            borderRadius: 13,
+                            background: 'rgba(255, 107, 53, 0.20)',
+                            border: '1px solid rgba(255, 107, 53, 0.52)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <ZoomInIcon size={21} color={MOLTEN_STAGE.moltenOrange} />
+                        </div>
+                        <div style={{minWidth: 0}}>
+                          <div
+                            style={{
+                              fontFamily: FONT_SANS,
+                              fontSize: 18,
+                              fontWeight: 800,
+                              color: '#F8FAFC',
+                              whiteSpace: 'nowrap',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                            }}
+                          >
+                            Sunset_RAW.dng
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 13.5,
+                              fontWeight: 600,
+                              color: MOLTEN_STAGE.moltenOrangeSoft,
+                              marginTop: 2,
+                            }}
+                          >
+                            Full-Res Bitmap • Coil3 Precision.EXACT
+                          </div>
+                        </div>
+                      </div>
+
+                      <span
+                        style={{
+                          fontFamily: FONT_MONO,
+                          fontSize: 12.5,
+                          fontWeight: 800,
+                          padding: '6px 12px',
+                          borderRadius: 999,
+                          background: 'rgba(56, 189, 248, 0.16)',
+                          border: '1px solid rgba(56, 189, 248, 0.44)',
+                          color: MOLTEN_STAGE.steelCyan,
+                          whiteSpace: 'nowrap',
+                          flexShrink: 0,
+                        }}
+                      >
+                        Pinch &amp; Pan • 1x–5x
+                      </span>
+                    </div>
+
+                    {/* Full-Res Image Zoom Viewport (1.0x -> 3.2x) */}
+                    <div
+                      style={{
+                        flex: 1,
+                        minHeight: 0,
+                        position: 'relative',
+                        borderRadius: 20,
+                        overflow: 'hidden',
+                        background: '#090D16',
+                        border: '1px solid rgba(255,255,255,0.14)',
+                      }}
+                    >
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          transform: `translate(${imgPanX}px, ${imgPanY}px) scale(${imgZoom})`,
+                          transformOrigin: '54% 55%',
+                        }}
+                      >
+                        <svg
+                          viewBox="0 0 640 360"
+                          preserveAspectRatio="xMidYMid slice"
+                          style={{width: '100%', height: '100%', display: 'block'}}
+                        >
+                          <defs>
+                            <linearGradient id="rawSky" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#0B1022" />
+                              <stop offset="45%" stopColor="#2E1065" />
+                              <stop offset="80%" stopColor="#C2410C" />
+                              <stop offset="100%" stopColor="#F59E0B" />
+                            </linearGradient>
+                            <linearGradient id="rawSea" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="0%" stopColor="#9A3412" />
+                              <stop offset="30%" stopColor="#1E293B" />
+                              <stop offset="100%" stopColor="#070B14" />
+                            </linearGradient>
+                            <radialGradient id="sunGlow" cx="54%" cy="49%" r="28%">
+                              <stop offset="0%" stopColor="#FFFBEB" stopOpacity="0.95" />
+                              <stop offset="40%" stopColor="#FDBA74" stopOpacity="0.48" />
+                              <stop offset="100%" stopColor="#EA580C" stopOpacity="0" />
+                            </radialGradient>
+                          </defs>
+
+                          {/* Sky & Sunset Glow */}
+                          <rect width="640" height="196" fill="url(#rawSky)" />
+                          <rect width="640" height="196" fill="url(#sunGlow)" />
+                          <circle cx="346" cy="176" r="18" fill="#FFFBEB" />
+
+                          {/* Crisp Distant Ridges */}
+                          <path
+                            d="M0 196 L0 158 L88 128 L184 164 L274 124 L378 166 L488 132 L585 162 L640 144 L640 196 Z"
+                            fill="#1E1B4B"
+                            opacity="0.78"
+                          />
+                          <path
+                            d="M0 196 L0 174 L112 152 L226 182 L318 164 L436 184 L548 162 L640 178 L640 196 Z"
+                            fill="#0F172A"
+                            opacity="0.94"
+                          />
+
+                          {/* Alpine Lake & Sun Reflection Shimmer */}
+                          <rect y="196" width="640" height="164" fill="url(#rawSea)" />
+                          <ellipse cx="346" cy="204" rx="28" ry="2.5" fill="#FEF3C7" opacity="0.80" />
+                          <ellipse cx="346" cy="212" rx="20" ry="2" fill="#FDE68A" opacity="0.62" />
+                          <ellipse cx="346" cy="221" rx="14" ry="1.8" fill="#FDBA74" opacity="0.48" />
+                          <ellipse cx="346" cy="231" rx="9" ry="1.5" fill="#FB923C" opacity="0.35" />
+
+                          {/* Crisp Centered Sailboat Detail (Sharp & centered at 3.2x zoom!) */}
+                          <path
+                            d="M326 218 L368 218 L362 225 L332 225 Z"
+                            fill="#090D16"
+                          />
+                          <path
+                            d="M346 217 L346 190 L364 213 L346 213 Z"
+                            fill="#FFFBEB"
+                            opacity="0.95"
+                          />
+                          <path
+                            d="M344 217 L344 195 L332 213 L344 213 Z"
+                            fill="#FED7AA"
+                            opacity="0.82"
+                          />
+
+                          {/* Foreground Pine Silhouette */}
+                          <path
+                            d="M0 360 L0 286 L55 262 L106 296 L158 274 L214 316 L264 360 Z"
+                            fill="#050811"
+                          />
+                        </svg>
+                      </div>
+
+                      {/* Subtle Pinch-to-Zoom Gesture Indicator Rings */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          pointerEvents: 'none',
+                          opacity: pinchRingOpacity,
+                        }}
+                      >
+                        <div
+                          style={{
+                            position: 'absolute',
+                            left: `${42 - imgZoomT * 10}%`,
+                            top: `${56 + imgZoomT * 8}%`,
+                            width: 34,
+                            height: 34,
+                            borderRadius: '50%',
+                            border: '2px solid rgba(255,255,255,0.85)',
+                            background: 'rgba(56,189,248,0.24)',
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        />
+                        <div
+                          style={{
+                            position: 'absolute',
+                            left: `${62 + imgZoomT * 10}%`,
+                            top: `${38 - imgZoomT * 8}%`,
+                            width: 34,
+                            height: 34,
+                            borderRadius: '50%',
+                            border: '2px solid rgba(255,255,255,0.85)',
+                            background: 'rgba(255,107,53,0.28)',
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        />
+                      </div>
+
+                      {/* Bottom-Left EXIF / Resolution Chip */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          bottom: 14,
+                          left: 14,
+                          padding: '6px 12px',
+                          borderRadius: 999,
+                          background: 'rgba(11, 16, 27, 0.90)',
+                          border: '1px solid rgba(255,255,255,0.22)',
+                          boxShadow: '0 8px 22px rgba(0,0,0,0.55)',
+                          fontFamily: FONT_MONO,
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          color: '#E2E8F0',
+                          zIndex: 10,
+                        }}
+                      >
+                        4000×3000 • 24.8 MB RAW
+                      </div>
+
+                      {/* Bottom-Right Active Zoom & Reset Pill (matches MediaPlayerScreen.kt) */}
+                      <div
+                        style={{
+                          position: 'absolute',
+                          bottom: 12,
+                          right: 14,
+                          padding: '7px 15px',
+                          borderRadius: 999,
+                          background: 'rgba(11, 16, 27, 0.92)',
+                          border: `1.5px solid ${
+                            imgZoom > 1.05
+                              ? MOLTEN_STAGE.moltenOrange
+                              : 'rgba(255,255,255,0.24)'
+                          }`,
+                          boxShadow:
+                            imgZoom > 1.05
+                              ? '0 10px 28px rgba(0,0,0,0.65), 0 0 18px rgba(255,107,53,0.28)'
+                              : '0 10px 28px rgba(0,0,0,0.65)',
+                          fontFamily: FONT_MONO,
+                          fontSize: 13.5,
+                          fontWeight: 800,
+                          color: '#F8FAFC',
+                          zIndex: 10,
+                        }}
+                      >
+                        {imgZoomLabel}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* LAYER 3B: Built-in PDF Reader Glass Card (Slides in after Image Zoom fades out!) */}
                 {pdfCardP > 0.01 && (
                   <div
                     style={{
@@ -745,7 +1048,7 @@ export const Scene3GalleryMedia: React.FC = () => {
                       inset: 0,
                       opacity: pdfCardP,
                       transform: `translateY(${
-                        (1 - pdfEnter) * 28 + (1 - pdfExit) * -12
+                        (1 - pdfCardP) * 28
                       }px) scale(${0.96 + pdfCardP * 0.04})`,
                       padding: '16px 18px 18px',
                       borderRadius: 28,
@@ -1201,183 +1504,6 @@ export const Scene3GalleryMedia: React.FC = () => {
                           +
                         </div>
                       </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* LAYER 3B: WhatsApp Bridge Modal (Slides up cleanly after PDF card fades out!) */}
-                {waModalP > 0.01 && (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      right: 0,
-                      opacity: waModalP,
-                      transform: `translateY(${(1 - waModalP) * 34}px)`,
-                      padding: 22,
-                      borderRadius: 28,
-                      background:
-                        'linear-gradient(160deg, rgba(22,30,49,0.98) 0%, rgba(15,21,36,0.98) 100%)',
-                      border: '1.5px solid rgba(255,255,255,0.22)',
-                      boxShadow: '0 24px 56px rgba(0,0,0,0.65)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 14,
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <div
-                        style={{display: 'flex', alignItems: 'center', gap: 12}}
-                      >
-                        <div
-                          style={{
-                            width: 42,
-                            height: 42,
-                            borderRadius: 13,
-                            background: 'rgba(37, 211, 102, 0.18)',
-                            border: '1px solid rgba(37, 211, 102, 0.48)',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                          }}
-                        >
-                          <WhatsAppIcon size={22} color="#25D366" />
-                        </div>
-                        <div>
-                          <div
-                            style={{
-                              fontFamily: FONT_SANS,
-                              fontSize: 21,
-                              fontWeight: 800,
-                              color: '#F8FAFC',
-                            }}
-                          >
-                            WhatsApp Bridge
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 14,
-                              color: MOLTEN_STAGE.textSecondary,
-                            }}
-                          >
-                            Pilih mode kirim untuk 2 file terpilih
-                          </div>
-                        </div>
-                      </div>
-
-                      <span
-                        style={{
-                          fontFamily: FONT_MONO,
-                          fontSize: 12.5,
-                          fontWeight: 700,
-                          padding: '5px 10px',
-                          borderRadius: 999,
-                          background: 'rgba(255,255,255,0.08)',
-                          color: '#CBD5E1',
-                        }}
-                      >
-                        148 MB
-                      </span>
-                    </div>
-
-                    {/* Option 1: Kirim sebagai Media */}
-                    <div
-                      style={{
-                        padding: '15px 18px',
-                        borderRadius: 18,
-                        background: 'rgba(255,255,255,0.06)',
-                        border: '1px solid rgba(255,255,255,0.14)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                      }}
-                    >
-                      <div>
-                        <div
-                          style={{
-                            fontSize: 18,
-                            fontWeight: 700,
-                            color: '#F8FAFC',
-                          }}
-                        >
-                          Kirim sebagai Media
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 13.5,
-                            color: MOLTEN_STAGE.textMuted,
-                            marginTop: 2,
-                          }}
-                        >
-                          Kompresi standar untuk preview chat cepat
-                        </div>
-                      </div>
-                      <span
-                        style={{
-                          fontFamily: FONT_MONO,
-                          fontSize: 13,
-                          color: MOLTEN_STAGE.textMuted,
-                        }}
-                      >
-                        Cepat
-                      </span>
-                    </div>
-
-                    {/* Option 2: Dokumen Kualitas Asli (Highlighted) */}
-                    <div
-                      style={{
-                        padding: '16px 18px',
-                        borderRadius: 18,
-                        background: 'rgba(255, 107, 53, 0.16)',
-                        border: `1.5px solid ${MOLTEN_STAGE.moltenOrange}`,
-                        boxShadow: '0 0 24px rgba(255,107,53,0.18)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 12,
-                      }}
-                    >
-                      <div>
-                        <div
-                          style={{
-                            fontSize: 18.5,
-                            fontWeight: 800,
-                            color: '#FFFFFF',
-                          }}
-                        >
-                          Dokumen Kualitas Asli
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 13.5,
-                            color: '#FED7AA',
-                            marginTop: 2,
-                          }}
-                        >
-                          Zero kompresi • Resolusi 4K &amp; RAW utuh
-                        </div>
-                      </div>
-                      <span
-                        style={{
-                          fontFamily: FONT_MONO,
-                          fontSize: 12.5,
-                          fontWeight: 800,
-                          padding: '6px 12px',
-                          borderRadius: 999,
-                          background: MOLTEN_STAGE.moltenOrange,
-                          color: '#FFFFFF',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        ORIGINAL
-                      </span>
                     </div>
                   </div>
                 )}

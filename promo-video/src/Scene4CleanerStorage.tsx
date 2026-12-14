@@ -194,7 +194,7 @@ export const Scene4CleanerStorage: React.FC = () => {
                 color: MOLTEN_STAGE.textSecondary,
               }}
             >
-              Preset WA WebP • Images ↔ PDF • Media3 Video &amp; M4A
+              Preset WebP 75% • Images ↔ PDF • Media3 Video &amp; M4A
             </div>
           </div>
         </div>
@@ -394,7 +394,7 @@ export const Scene4CleanerStorage: React.FC = () => {
                   textOverflow: 'ellipsis',
                 }}
               >
-                DEL : /storage/emulated/0/WhatsApp/Media/Sent/video_master_4k.mp4
+                DEL : /storage/emulated/0/Movies/Drafts/video_master_4k.mp4
               </div>
             </div>
 
@@ -838,7 +838,7 @@ export const Scene4CleanerStorage: React.FC = () => {
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  WA &amp; Sosmed Preset
+                  Sosmed Hemat Preset
                 </div>
                 <div
                   style={{
